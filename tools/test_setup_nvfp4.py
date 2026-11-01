@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -174,6 +175,46 @@ class MockedInstall(unittest.TestCase):
                                       extra=[mock.patch.object(setup, "amd_gpus", lambda *a, **k: amd)])
         self.assertNotEqual(code, 0)
         self.assertIn("UD-IQ4_XS", out)
+
+    def test_rebuild_from_older_prebuilt_preserves_portable_flag(self):
+        """PR #58: NVFP4 fallback in main() preserves portable=True from BUILD.json when recompiling."""
+        import test_setup_golden as G
+        ram, found = G.PROFILES["128GB-1x24GB"]
+        cases = [
+            ({"version": "0.1.32", "source": "release", "portable": True, "cuda_dirs": ["<cuda>"]}, True),
+            ({"version": "0.1.32", "source": "release", "portable": False, "cuda_dirs": ["<cuda>"]}, False),
+            ({"version": "0.1.32", "source": "release", "cuda_dirs": ["<cuda>"]}, False),
+        ]
+        for meta_in, want_portable in cases:
+            with self.subTest(meta=meta_in), tempfile.TemporaryDirectory() as d:
+                eng = Path(d) / "engine"
+                eng.mkdir()
+                (eng / "BUILD.json").write_text(json.dumps(meta_in))
+                (eng / setup.EXE).write_bytes(b"engine")
+                built = []
+
+                def fake_build(gpu, vision, yes, llama, toolkit=None, portable=False):
+                    built.append({"gpu": gpu, "portable": portable, "toolkit": toolkit})
+                    (eng / "BUILD.json").write_text(json.dumps({
+                        "version": "0.1.33",
+                        "source": "local",
+                        "portable": portable,
+                        "cuda_dirs": ["<cuda>"]
+                    }))
+                    return eng
+
+                code, out, cfg, _ = G.install(
+                    ram, found,
+                    ["--family", "nvfp4", "--no-start"],
+                    extra=[
+                        mock.patch.object(setup, "get_prebuilt", lambda *a, **k: eng),
+                        mock.patch.object(setup, "build_engine", fake_build),
+                    ],
+                )
+                self.assertEqual(code, 0, out[-2000:])
+                self.assertIn("has no NVFP4 experts yet: compiling the engine from this source", out)
+                self.assertEqual(len(built), 1)
+                self.assertEqual(built[0]["portable"], want_portable)
 
 
 if __name__ == "__main__":
