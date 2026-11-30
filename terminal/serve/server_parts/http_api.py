@@ -116,10 +116,23 @@ DESKTOP_FREE_MIB = 2048          # #560 #516: below this, an AMD card that also 
 DESKTOP_RESERVE_MIB = 3072       # what kept KDE/Wayland alive beside a full expert cache in both reports
 
 
-def linux_desktop(env=None) -> bool:
-    """A graphical session on Linux (Wayland or X): its compositor, browser and apps take VRAM after the model has."""
+def under_wsl(env=None, release=None) -> bool:
+    """Linux under WSL: WSL_DISTRO_NAME is set, or the kernel's release (/proc/sys/kernel/osrelease) names Microsoft's."""
     env = os.environ if env is None else env
-    return os.name != "nt" and sys.platform != "darwin" and bool(env.get("WAYLAND_DISPLAY") or env.get("DISPLAY"))
+    if env.get("WSL_DISTRO_NAME"):
+        return True
+    if release is None:
+        release = os.uname().release if hasattr(os, "uname") else ""
+    return "microsoft" in str(release).lower()
+
+
+def linux_desktop(env=None, release=None) -> bool:
+    """A graphical session on Linux (Wayland or X): its compositor, browser and apps take VRAM after the model has.
+    Not under WSL: WSLg sets DISPLAY and WAYLAND_DISPLAY there, but the desktop is Windows', whose driver pages a
+    process's VRAM out under pressure; there is no amdgpu eviction to system RAM and no OOM killer for #560 #516."""
+    env = os.environ if env is None else env
+    return (os.name != "nt" and sys.platform != "darwin" and bool(env.get("WAYLAND_DISPLAY") or env.get("DISPLAY"))
+            and not under_wsl(env, release))
 
 
 def desktop_vram_note(backend, vram_free_mib, args: list, desktop: bool) -> str:
@@ -314,7 +327,7 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
                "experimental_speed_projection")
 
 
-def load_shared_settings(path, warn=print) -> dict:
+def load_shared_settings(path, warn=print, hy4: bool = False, inkling: bool = False) -> dict:
     """The settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -339,13 +352,13 @@ def load_shared_settings(path, warn=print) -> dict:
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, inkling=inkling))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False) -> dict:
     """The settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -357,7 +370,13 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()):    # Hy4's template also has max
+            if inkling:
+                if number:
+                    if not (value == value and 0 <= value <= 0.99):
+                        raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
+                elif value not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                    raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
+            elif value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()):    # Hy4's template also has max
                 raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
                                  else "reasoning_effort: none, low, medium or high")
         elif key == "temperature":
@@ -367,8 +386,9 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
             if not number or not 0 < value <= 1:
                 raise ValueError("top_p: 0 < top_p <= 1")
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise ValueError("top_k: an integer 1..64")
+            # as a request's top_k: 0 is off, and the engine keeps at most 64 candidates (Service.run)
+            if not number or value != int(value) or value < 0:
+                raise ValueError("top_k: a whole number, 0 for off (the engine keeps at most 64)")
             value = int(value)
         elif key in ("seed", "max_tokens"):
             if not number or value != int(value) or value <= 0:
@@ -524,8 +544,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[strata] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+            # 0 is off, as in a request and in the model cards (Inkling 2 Mini's recommended sampling has top_k 0):
+            # the engine's sampled path then keeps its widest list, 64 candidates
+            if not number or value != int(value) or value < 0:
+                raise SystemExit(f"[strata] config sampling.top_k={value!r}: a whole number, 0 for off (the engine "
+                                 "keeps at most 64)")
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:

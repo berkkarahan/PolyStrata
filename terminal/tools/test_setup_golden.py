@@ -104,6 +104,7 @@ def install(ram, found, argv, answers=None, extra=(), avx512=False, configs=()):
             mock.patch.object(setup, "_CONTROL_HOME", None),
             mock.patch.object(setup, "move_over_old_layout", return_value=[]),
             mock.patch.object(setup, "GPU_PICK", None),
+            mock.patch.object(setup, "OLD_GPUS", None),
             mock.patch.object(setup, "data_folder", lambda d, *a, **k: (t / "data", [])),
             mock.patch.object(setup, "load_settings", lambda: {}),
             mock.patch.object(setup, "save_settings", lambda s: None),

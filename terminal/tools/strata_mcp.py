@@ -206,12 +206,12 @@ FALLBACK_FAMILIES = {
                 "about": "experimental, on the strata-poly engine: one NVIDIA card, Linux or Windows, or a Mac (beta); "
                          "AMD cards are not ready (docs/models/inkling.md); reads pictures; a 17.6 GB file, or 13.6 or 9.1 GB",
                 "tag": "inkling-", "engine": "poly", "vision": True, "experimental": True,
-                "models": {"UD-Q4_K_XL": {"about": "4-bit experts (NVFP4, Unsloth Dynamic), 8-bit where they write",
-                                          "download_gb": 17.6, "ram_gb": 21, "arena_gb": 15.797846016},
-                           "UD-Q3_K_XL": {"about": "3-bit i-quant and 4-bit experts mixed",
-                                          "download_gb": 13.6, "ram_gb": 17, "arena_gb": 12.198739968},
-                           "UD-Q2_K_XL": {"about": "1- to 2-bit experts: the smallest",
-                                          "download_gb": 9.1, "ram_gb": 13, "arena_gb": 7.888306176}}},
+                "models": {"UD-Q4_K_XL": {"about": "4-bit experts (NVFP4, Unsloth Dynamic), 8-bit where they write, and DSpark drafter",
+                                          "download_gb": 18.0, "ram_gb": 21, "arena_gb": 15.797846016},
+                           "UD-Q3_K_XL": {"about": "3-bit i-quant and 4-bit experts mixed, and DSpark drafter",
+                                          "download_gb": 14.0, "ram_gb": 17, "arena_gb": 12.198739968},
+                           "UD-Q2_K_XL": {"about": "1- to 2-bit experts: the smallest, and DSpark drafter",
+                                          "download_gb": 9.5, "ram_gb": 13, "arena_gb": 7.888306176}}},
     "flint": {"title": "Flint 40B-A2.5B", "about": "on the strata-poly engine: one NVIDIA card, Linux or Windows; a "
                                                     "25 GB file, ~29 GB of RAM beside an 8 GB card; three other sizes "
                                                     "too, no images",
@@ -926,7 +926,7 @@ class Strata:
         # tests: the interpreter that runs setup / the server. The app's Control runs the installer on its own Python.
         self.python_override: str | None = sys.executable if CONTROL else None
         self.health_timeout = 2.0
-        self._non_strata_ports: set[int] = set()        # #6475: unconfigured fallback ports that already answered as non-Strata
+        self._non_strata_ports: set[int] = set()        # #6475: unconfigured fallback ports that already answered as non-PolyStrata
 
     # ---- setup.py's own tables and logic
     def setup_module(self):
@@ -2079,8 +2079,8 @@ class Strata:
             if explicit not in ps and explicit not in self._non_strata_ports:
                 ps.append(explicit)
         elif not ps and not self.no_default_port():
-            # #6475: only probe DEFAULT_PORT (8080) as a fallback when no Strata configs/servers name other ports,
-            # STRATA_NO_DEFAULT_PORT is not set, and 8080 has not already answered as a non-Strata listener.
+            # #6475: only probe DEFAULT_PORT (8080) as a fallback when no PolyStrata configs/servers name other ports,
+            # STRATA_NO_DEFAULT_PORT is not set, and 8080 has not already answered as a non-PolyStrata listener.
             if DEFAULT_PORT not in self._non_strata_ports:
                 ps.append(DEFAULT_PORT)
         return list(dict.fromkeys(int(p) for p in ps))
