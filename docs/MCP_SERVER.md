@@ -140,7 +140,8 @@ setup command. The assistant should show you the plan and call again with `confi
 
 It then runs the same steps `START-HERE.bat` / `setup.sh` run:
 
-1. It creates `.venv` with the Python it runs on, if `.venv` is missing.
+1. It creates `.venv` the same way the launchers do (uv with its own Python, or Python's own `venv` module as the
+   fallback), if `.venv` is missing.
 2. It runs `setup.py --yes --no-start --family ... --model ... --context ... --vision ...` as a background process.
    The output goes to `.strata-mcp/setup.log` in the PolyStrata folder.
 

@@ -27,7 +27,7 @@ def _preflight(argv):
     sys.stderr.write(
         "strata: the interpreter %s is missing packages the API server needs: %s.\n"
         "        Starting and serving never install anything. Use the PolyStrata terminal archive (it carries them),\n"
-        "        or install them yourself: python -m pip install -r requirements.txt\n"
+        "        or install them yourself: uv pip install -r requirements.txt (in the terminal folder, where setup made .venv)\n"
         "        (status, monitor, timeskip and tune plan do not need them)\n" % (sys.executable, ", ".join(missing)))
     return 5
 

@@ -7,6 +7,18 @@ import tempfile
 
 import pytest as _pytest
 
+# Tests never fetch uv: every install test runs the documented STRATA_NO_UV=1 path (Python's own
+# venv and pip), so a test without a uv stub cannot end in a real download. Set per test (not once
+# for the session): a test that clears or changes the variable must not leak it into the next one.
+# A live test that wants the uv path sets STRATA_TEST_ALLOW_NETWORK=1 (and may unset it itself).
+@_pytest.fixture(autouse=True)
+def _offline_installs():
+    if os.environ.get("STRATA_TEST_ALLOW_NETWORK") != "1":
+        os.environ["STRATA_NO_UV"] = "1"
+    yield
+    if os.environ.get("STRATA_TEST_ALLOW_NETWORK") != "1":
+        os.environ.pop("STRATA_NO_UV", None)
+
 
 @_pytest.fixture(autouse=True)
 def _fresh_setup_globals():

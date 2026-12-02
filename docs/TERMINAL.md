@@ -2,6 +2,10 @@
 
 `strata launch` (guided setup, serve and monitor) and `strata connect` (setup for your coding apps): see [TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md).
 
+## The desktop cockpit
+
+`python terminal/gui/app.py` (from the top folder; install `uv pip install --python terminal/.venv/Scripts/python.exe -r terminal/requirements-gui.txt` once, or without `--python` from the `terminal` folder) opens a window for the everyday round of `strata launch` and `strata monitor`: pick a saved preset, start and stop the engine, watch speed, memory and requests, and change the engine's choices in plain words. It drives the same presets, the same launch runner and the same runtime as the commands below, so nothing it shows is a second source of truth.
+
 For the shortest path, use the [terminal quick start](TERMINAL_QUICKSTART.md). This is the Strata project's Terminal, which PolyStrata carries as `terminal/strata.py` ([where the command comes from](TERMINAL_LAUNCH.md#where-the-command-comes-from)). Every command below is typed as `strata ...`; in a PolyStrata copy, run `terminal/.venv/bin/python terminal/strata.py ...` from the top folder instead (Windows: `terminal\.venv\Scripts\python terminal\strata.py ...`).
 
 Tab completion. `strata complete --shell bash|zsh|fish` prints a completion script that is built from the commands, sub-commands and options of the `strata` you run, so it always matches your version. It needs no extra package.
@@ -177,7 +181,7 @@ strata bench compare ./bench-baseline ./bench-monitored --output json
 The basic CLI and status command use Python's standard library. The interactive monitor is an optional component:
 
 ```sh
-python -m pip install -r terminal/requirements-monitor.txt
+uv pip install --python terminal/.venv/bin/python -r terminal/requirements-monitor.txt
 strata monitor --url http://127.0.0.1:8095
 ```
 

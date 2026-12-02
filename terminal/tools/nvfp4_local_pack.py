@@ -56,9 +56,12 @@ def require_packages() -> None:
     if missing:
         req = HERE.parent / "requirements-nvfp4-local.txt"
         sys.exit("tools/nvfp4_local_pack.py needs the Python package%s %s, which %s not installed for %s.\n"
-                 "Install %s with:  %s -m pip install -r %s" % ("s" if len(missing) > 1 else "", ", ".join(missing),
-                                                                "are" if len(missing) > 1 else "is", sys.executable,
-                                                                "them" if len(missing) > 1 else "it", sys.executable, req))
+                 "Run the prepare step through setup.py (it installs %s from %s), or install %s with:  "
+                 "uv pip install --python %s -r %s"
+                 % ("s" if len(missing) > 1 else "", ", ".join(missing),
+                    "are" if len(missing) > 1 else "is", sys.executable,
+                    "them" if len(missing) > 1 else "it", req, "them" if len(missing) > 1 else "it",
+                    sys.executable, req))
 
 
 CSF_FIXED = ".nvfp4_csf_fixed"

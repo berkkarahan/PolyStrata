@@ -44,6 +44,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+try:                                                    # the sibling that finds or fetches uv; an update
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import uv_bootstrap                                 # that is half-landed keeps the pip fallback alive
+except Exception:                                       # noqa: BLE001
+    uv_bootstrap = None
+
 PROTOCOL = "2025-06-18"
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")   # the revisions this server answers in
 VERSION = "0.1.0"
@@ -3621,12 +3627,17 @@ def install_job(spec_path: str) -> int:
     try:
         if spec.get("create_venv"):
             venv = root / ".venv"
-            if py.exists() and subprocess.run([str(py), "-m", "pip", "--version"], capture_output=True).returncode:
-                print("strata-mcp: .venv has no pip (an earlier run stopped half-way): making it again", flush=True)
+            if py.exists() and subprocess.run([str(py), "-c", "import sys"], capture_output=True).returncode:
+                print("strata-mcp: the Python environment (.venv) does not run (an earlier run stopped half-way): "
+                      "making it again", flush=True)
                 shutil.rmtree(venv, ignore_errors=True)
             if not py.exists():
                 print(f"strata-mcp: creating PolyStrata's Python environment in {venv} ...", flush=True)
-                r = subprocess.run([spec["base_python"], "-m", "venv", str(venv)])
+                uv = uv_bootstrap.find(root) if uv_bootstrap is not None else None
+                if uv is not None:
+                    r = subprocess.run([str(uv), "venv", "--managed-python", "--python", "3.12", str(venv)])
+                else:
+                    r = subprocess.run([spec["base_python"], "-m", "venv", str(venv)])
                 if r.returncode or not py.exists():
                     print("\n  [X]  could not create the Python environment (.venv)", flush=True)
                     print("       Linux: install python3-venv (sudo apt install python3-venv) or run ./setup.sh "

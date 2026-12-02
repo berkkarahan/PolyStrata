@@ -191,13 +191,13 @@ cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUD
 cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON \
   -DCMAKE_HIP_ARCHITECTURES=gfx1201
 cmake --build build -j
-python3 -m venv terminal/.venv && terminal/.venv/bin/pip install -r terminal/requirements.txt
+uv venv --python 3.12 terminal/.venv && uv pip install --python terminal/.venv/bin/python -r terminal/requirements.txt
 ```
 
 ### 2. Download and pack
 
 ```sh
-.venv/bin/pip install huggingface_hub hf_transfer
+uv pip install --python .venv/bin/python huggingface_hub hf_transfer
 HF_HUB_ENABLE_HF_TRANSFER=1 .venv/bin/hf download agentionai/Qwen3.8-Flash-Next-Gyro-GGUF \
   Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf --local-dir models
 terminal/.venv/bin/python terminal/tools/iq_pack.py \

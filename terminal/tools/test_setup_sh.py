@@ -6,6 +6,7 @@ from a directory outside a checkout whose path contains spaces. Run on macOS or 
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -49,15 +50,23 @@ elif name in ('apt-get', 'dnf', 'pacman'):
     if state.get('package_fail'): sys.exit(17)
     if args[0] != 'update': executable(root / 'bin' / ('python' if name == 'pacman' else 'python3'))
 elif name == 'uv':
-    assert args == ['venv', '--managed-python', '--seed', '--python', '3.12', '.venv'], args
+    if args == ['--version']:
+        print('uv 0.13.10 (fixture)'); sys.exit(0)
+    assert args == ['venv', '--managed-python', '--python', '3.12', '.venv'], args
     venv()
 elif name == 'curl':
     if state.get('download_fail'): sys.exit(22)
     Path(args[args.index('-o') + 1]).write_bytes(b'archive fixture')
-elif name == 'shasum':
-    print(('bad-hash' if state.get('hash_fail') else os.environ['BOOTSTRAP_PIN']) + '  ' + args[-1])
+elif name in ('shasum', 'sha256sum'):
+    file = args[-1]
+    if Path(file).name.startswith('uv-'):
+        pin = 'bad-hash' if state.get('uv_hash_fail') else os.environ.get('BOOTSTRAP_UV_PIN', 'no-pin')
+    else:
+        pin = 'bad-hash' if state.get('hash_fail') else os.environ['BOOTSTRAP_PIN']
+    print(pin + '  ' + file)
 elif name == 'tar':
-    executable(Path(args[args.index('-C') + 1]) / 'python/bin/python3')
+    inside = 'uv' if Path(args[1]).name.startswith('uv-') else 'python/bin/python3'
+    executable(Path(args[args.index('-C') + 1]) / inside)
     if state.get('extract_fail'): sys.exit(2)
 elif name.startswith('python'):
     in_venv = '.venv' in Path(sys.argv[0]).parts
@@ -93,9 +102,17 @@ class ShellBootstrap(unittest.TestCase):
         (self.root / 'stub').write_text(self.stub)
         self.state = {}
         self.env = dict(os.environ, PATH=str(self.bin), BOOTSTRAP_FIXTURE=str(self.root), BOOTSTRAP_PIN=PIN)
+        self.env.pop('STRATA_NO_UV', None)
         self.env.pop('STRATA_UV', None)
+        self.env.pop('STRATA_UV_BASE', None)
         # No real installer/downloader/Python can leak through this isolated PATH.
         for name in ('dirname', 'rm', 'mkdir', 'mv', 'mktemp'):
+            (self.bin / name).symlink_to(shutil.which(name))
+        # The uv path runs real programs of its own: sed (uv_ok's version check), cut and
+        # sha256sum/shasum (the download's hash) and, for the download, find, head and chmod.
+        # sha256sum wins hash_of's preference when the machine has it; the shasum stub below
+        # covers the machines that only have shasum.
+        for name in ('sed', 'cut', 'find', 'head', 'chmod'):
             (self.bin / name).symlink_to(shutil.which(name))
         for name in ('uname', 'grep', 'id'):
             self.command(name)
@@ -123,6 +140,19 @@ class ShellBootstrap(unittest.TestCase):
         path = self.root / 'calls.jsonl'
         calls = [json.loads(s) for s in path.read_text().splitlines()] if path.exists() else []
         return [c for c in calls if name is None or c['name'] == name]
+
+    def uv_sha(self, key):
+        """The SHA-256 setup.sh pins for one uv target (UV_SHA_LNX_X64, UV_SHA_LNX_X64_MUSL ...)."""
+        text = (ROOT.parent / 'setup.sh').read_text(encoding='utf-8')
+        return re.search(rf"^UV_SHA_{key}=([0-9a-f]{{64}})$", text, re.M).group(1)
+
+    def uv_download(self, sha_key='LNX_X64'):
+        """The launcher's own uv fetch: curl, the hash tool and tar are stubs; the pin comes from
+        setup.sh itself, so a pin that drifts from the module's fails here too."""
+        self.state['arch'] = 'x86_64'
+        self.env['BOOTSTRAP_UV_PIN'] = self.uv_sha(sha_key)
+        for name in ('curl', 'shasum'):
+            self.command(name)
 
     def setup_calls(self):
         return [c for c in self.calls() if c['args'] and c['args'][0] == 'tools/setup_launcher.py']
@@ -260,7 +290,8 @@ class ShellBootstrap(unittest.TestCase):
         result = self.run_launcher()
         self.assertEqual(result.returncode, 1)
         self.assertIn('native terminal', result.stderr)
-        self.assertFalse(self.calls('curl'))
+        self.assertFalse([c for c in self.calls('curl') if 'python-build-standalone' in c['args'][-1]])
+        self.assertFalse((self.repo / '.python/python').exists())
 
     def test_linux_package_managers(self):
         for manager in ('apt-get', 'dnf', 'pacman'):
@@ -306,31 +337,48 @@ class ShellBootstrap(unittest.TestCase):
         self.assertIn('No supported Python installer', result.stderr)
         self.assertFalse(self.setup_calls())
 
-    def test_uv_opt_in_and_nixos_use_managed_python(self):
+    def test_uv_is_the_default_path_on_both_platforms(self):
         self.command('uv')
         self.command('python3')
-        for nixos in (False, True):
-            with self.subTest(nixos=nixos):
-                self.state['nixos'] = nixos
-                self.env['STRATA_UV'] = '0' if nixos else '1'
-                self.assertEqual(self.run_launcher().returncode, 0)
+        for platform in ('Linux', 'Darwin'):
+            with self.subTest(platform=platform):
+                self.state['platform'] = platform
+                self.assert_success(self.run_launcher())
                 shutil.rmtree(self.repo / '.venv')
         self.assertEqual(len(self.calls('uv')), 2)
         self.assertFalse(self.calls('python3'))
+        self.assertFalse(self.calls('curl'))
 
-    def test_uv_is_not_selected_just_because_installed(self):
+    def test_strata_no_uv_forces_the_standard_venv(self):
         self.command('uv')
         self.command('python3')
+        self.env['STRATA_NO_UV'] = '1'
         self.assert_success(self.run_launcher())
+        self.assertTrue(any(c['args'][:2] == ['-m', 'venv'] for c in self.calls('python3')))
         self.assertFalse(self.calls('uv'))
 
-    def test_requested_uv_missing_does_not_silently_change_interpreter(self):
+    def test_uv_is_fetched_when_not_installed(self):
+        self.uv_download()
+        self.assert_success(self.run_launcher())
+        self.assertTrue((self.repo / '.uv/uv').exists())
+        self.assertFalse(list((self.repo / '.uv').glob('bootstrap.*')))
+        self.assertEqual(len([c for c in self.calls('uv') if c['args'][:1] == ['venv']]), 1)
+        self.assertFalse(self.calls('python3'))
+        self.assertFalse(self.calls('sudo'))
+
+    def test_a_uv_download_that_is_not_the_pin_is_never_used(self):
+        self.uv_download()
+        self.state['uv_hash_fail'] = True
         self.command('python3')
-        self.env['STRATA_UV'] = '1'
-        result = self.run_launcher()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('Install uv', result.stderr)
-        self.assertFalse(self.setup_calls())
+        self.assert_success(self.run_launcher())
+        self.assertFalse((self.repo / '.uv/uv').exists(), "a download without its pin is never run")
+        self.assertTrue(any(c['args'][:2] == ['-m', 'venv'] for c in self.calls('python3')))
+
+    def test_nixos_downloads_the_musl_build(self):
+        self.state['nixos'] = True
+        self.uv_download('LNX_X64_MUSL')
+        self.assert_success(self.run_launcher())
+        self.assertIn('musl', self.calls('curl')[0]['args'][-1])
 
     def test_unsupported_platform_does_not_install(self):
         self.state['platform'] = 'FreeBSD'

@@ -69,7 +69,8 @@ defaults on later runs. Use `terminal/scripts/run-<model>.sh` (or `python termin
 `./setup.sh --list-models` lists the platform's models, quantizations and context choices without installing them. `--hf-token TOKEN` (or `HF_TOKEN`) authenticates Hugging Face downloads for the current run without saving the token on disk.
 
 On both Linux and macOS, `setup.sh` follows `START-HERE.bat`'s launch sequence: reuse a working `terminal/.venv`, otherwise
-find 64-bit Python 3.10 or newer, install Python if needed, and create the private environment. Its shared menu
+make the private environment with uv (uv also brings its own Python), and fall back to finding or installing Python and
+Python's own `venv` module when uv cannot be found or fetched (`STRATA_NO_UV=1` forces that fallback). Its shared menu
 (`terminal/tools/setup_launcher.py`) reads the existing model catalogs and passes `--family`, `--model`, and `--context`
 to `engine/metal/setup_mac.py` on macOS or `terminal/setup.py` on Linux. Mac menus include only the families and quantizations
 supported by Metal. The installer still checks hardware and handles its other settings.
@@ -95,9 +96,10 @@ An incomplete `.venv` is recreated on the next run. Errors wait for Enter only w
 terminals; redirected or noninteractive commands exit with the failure status immediately.
 
 Linux installs missing Python packages with `apt-get`, `dnf` or `pacman`, using sudo unless already running as
-root. Apple Silicon macOS uses a checksum-verified standalone Python in `terminal/.python` when a suitable interpreter
-is unavailable; it needs neither sudo nor Homebrew. Other distributions get instructions to install Python
-manually. A working environment is reused without running any of these installation steps.
+root — that is the fallback for a PC where uv cannot be found or downloaded. Apple Silicon macOS uses a
+checksum-verified standalone Python in `terminal/.python` in the same fallback case; it needs neither sudo nor
+Homebrew. Other distributions get instructions to install Python manually. A working environment is reused without
+running any of these installation steps.
 
 On Nix/NixOS, you can use the flake:
 
@@ -105,8 +107,10 @@ On Nix/NixOS, you can use the flake:
 nix develop -c ./setup.sh
 ```
 
-NixOS uses uv to create a managed Python environment. On other systems, `STRATA_UV=1 ./setup.sh` opts into the
-same path. Install uv first; ordinary Linux and macOS launches use Python's standard `venv` module.
+NixOS uses uv to create a managed Python environment (the launcher downloads a pinned, checksum-verified uv when it
+is not installed). On every other system the same uv path is the default: setup fetches the pinned release into
+`terminal/.uv/` and reuses it from then on, offline included. `STRATA_NO_UV=1 ./setup.sh` runs the older venv-and-pip
+path instead.
 
 ## AMD cards
 

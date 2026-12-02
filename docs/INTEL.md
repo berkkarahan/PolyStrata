@@ -24,7 +24,7 @@ docker build --pull -t strata-sycl-dev engine/sycl/tools                 # once,
 ./setup.sh --backend sycl [setup's options, e.g. --model IQ3_S --context 32768 --port 8085]
 ```
 
-`setup.sh` makes its own Python environment in `.venv`. Do not run `python3 engine/sycl/setup_intel.py` yourself: Ubuntu's system
+`setup.sh` makes its own Python environment in `.venv` (with uv, which brings its own Python). Do not run `python3 engine/sycl/setup_intel.py` yourself: Ubuntu's system
 Python refuses it (`externally-managed-environment`). `./setup.sh --backend sycl` is the one command for the first install and
 every later start. Then `run-<model>.sh` starts the model; the first start of a 30 GB model takes about two minutes.
 

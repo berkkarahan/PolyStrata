@@ -263,9 +263,9 @@ def exit_with_parent():
     """STRATA_EXIT_WITH_PARENT (set by setup.py to its own process id, and by the desktop shell to 1): end when the process that started
     this one ends, so a cancelled or killed setup does not leave a download running on its own (#3257: taskkill /T does not reach a
     grandchild whose parent is gone).  A number is the id to watch.  "1" means "whoever started me", read as our parent id, and is what
-    a spawner with nothing between us and the child should keep using: a venv's python.exe on Windows is a launcher that runs the real
-    interpreter as its own child, so there getppid() names a stub that lives exactly as long as we do, and a spawner that wants to be
-    followed has to say which id it is."""
+    a spawner with nothing between us and the child should keep using: Python's own venv module makes a python.exe on Windows that is a
+    launcher running the real interpreter as its child, so there getppid() names a stub that lives exactly as long as we do, and a spawner
+    that wants to be followed has to say which id it is (a uv-made venv's python.exe is a single process: the named id is right either way)."""
     raw = (os.environ.get("STRATA_EXIT_WITH_PARENT") or "").strip()
     if raw == "1":                                          # "whoever started me": read the sentinel before the digits,
         parent = os.getppid()                               # else "1" parses as pid 1 and the watch never arms at all

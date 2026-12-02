@@ -16,8 +16,9 @@ def exit_with_parent(env=None, poll=1.5):
     raw = (env.get("STRATA_EXIT_WITH_PARENT") or "").strip()
     if raw == "1":                                           # "whoever started me": read the sentinel before the digits
         parent = os.getppid()
-    elif raw.isdigit():                                      # setup.py names its own id (#6190): a venv's python.exe on Windows is a launcher
-        parent = int(raw)                                    # whose child is the interpreter, so getppid() there is a stub, not setup
+    elif raw.isdigit():                                      # setup.py names its own id (#6190): Python's venv module makes a
+        parent = int(raw)                                    # python.exe on Windows that is a launcher (a uv venv's is a single
+                                                             # process): the named id is the one to watch either way
     else:
         return False
     if parent <= 1 or parent == os.getpid():

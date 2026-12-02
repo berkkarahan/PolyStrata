@@ -48,8 +48,8 @@ Start a model with its run script (`terminal/run-iq3_s.sh`) or `./setup.sh`.
 You need the CUDA 13.0 toolkit (`/usr/local/cuda`; DGX OS has it), cmake, ninja and Python 3.10 or newer. From the top of the checkout:
 
 ```sh
-python3 -m venv terminal/.venv-build
-terminal/.venv-build/bin/pip install -r terminal/requirements.txt -r terminal/requirements-build.txt
+uv venv --python 3.12 terminal/.venv-build
+uv pip install --python terminal/.venv-build/bin/python -r terminal/requirements.txt -r terminal/requirements-build.txt
 PATH="$PWD/terminal/.venv-build/bin:/usr/local/cuda/bin:$PATH" PYTHON="$PWD/terminal/.venv-build/bin/python" JOBS=16 sh engine/spark/build_engine.sh
 mkdir -p terminal/engine && cp -r out-spark/engine/. terminal/engine/
 ```

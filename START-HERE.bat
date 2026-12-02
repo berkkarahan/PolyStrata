@@ -16,6 +16,17 @@ rem install or download. (START-HERE.bat --setup, --update)
 if exist "python\python.exe" goto bundled
 if exist ".venv\Scripts\python.exe" goto run
 
+rem uv makes .venv with its own Python: no Python install, no python3-venv package. An offline
+rem PC (or STRATA_NO_UV=1) falls back to the interpreter search and Python's own venv below.
+set "UV="
+if not defined STRATA_NO_UV call :finduv
+if defined UV (
+  echo Creating the private Python environment in .venv with uv ...
+  %UV% venv --managed-python --python 3.12 .venv
+  if exist ".venv\Scripts\python.exe" goto run
+  echo  uv could not create the Python environment. Falling back to an installed Python ...
+)
+
 call :findpy
 if defined PY goto venv
 echo.
@@ -45,6 +56,19 @@ if exist ".venv\Scripts\python.exe" goto run
 echo  Could not create the Python environment in .venv
 pause
 exit /b 1
+
+:finduv
+rem uv on PATH first; then the pinned release downloaded into .uv and checked against its
+rem SHA-256 (the uv project's sha256.sum, the pins uv_bootstrap.py keeps too). Nothing is
+rem downloaded on ARM64: the pinned archive is an x64 build, like the Python installer below.
+set "UV="
+where uv >nul 2>nul
+if not errorlevel 1 (set "UV=uv") & goto :eof
+if exist ".uv\uv.exe" (set "UV=.uv\uv.exe") & goto :eof
+mkdir ".uv" 2>nul
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$b = if ($env:STRATA_UV_BASE) { $env:STRATA_UV_BASE.TrimEnd('/') } else { 'https://github.com/astral-sh/uv/releases/download/0.13.10' }; [Net.ServicePointManager]::SecurityProtocol='Tls12'; $z = \"$env:TEMP\strata-uv.zip\"; Invoke-WebRequest -UseBasicParsing \"$b/uv-x86_64-pc-windows-msvc.zip\" -OutFile $z; if ((Get-FileHash $z -Algorithm SHA256).Hash.ToLower() -ne '297b3881fe1adfb922becc2c1613202abb41dc83ea5ff43d472aa087ca1f8683') { exit 1 }; Expand-Archive -Force $z \"$env:TEMP\strata-uv\"; Copy-Item \"$env:TEMP\strata-uv\uv.exe\" .uv\uv.exe"
+if exist ".uv\uv.exe" set "UV=.uv\uv.exe"
+goto :eof
 
 :bundled
 set "PYTHONNOUSERSITE=1"

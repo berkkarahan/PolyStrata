@@ -1,0 +1,52 @@
+{
+  "title": "Lock the cockpit's composition",
+  "question": "The roll dealt three ways to organise the PolyStrata engine cockpit — same world, three different shells. Lock one, steer the next hand, or re-roll.",
+  "options": [
+    {
+      "id": "command-deck",
+      "kind": "assigned",
+      "label": "Command deck",
+      "kicker": "THE ROLL",
+      "thesis": "Everything the engine is doing on one dense grid — state, speed, memory, requests, log — with Configure and This PC one tab away.",
+      "palette": ["#10b981", "#f9fafb", "#221e1f", "#0f97ff"],
+      "materials": ["Gainsty-derived tokens", "Outfit", "1px hairlines", "12-col tile grid"],
+      "viewport": "Top bar with four tabs over a 12-column tile grid: the state tile anchors rows 1-2, speed, VRAM, RAM and an amber warm-up tile beside it, request list and plain-words log below.",
+      "risk": "Density can tip into dashboard noise for a first-time user; the state tile must stay unmistakably the keystone.",
+      "raised": [
+        {
+          "from": "signals-instruments-split-flap-concourse",
+          "raise": "The deck's structure never moves, only its state fields flip in place — tiles hold their cells while the engine's state cascades through them."
+        }
+      ],
+      "html": ".impeccable/mocks/decision/command-deck.html",
+      "comp": ".impeccable/mocks/decision/command-deck.webp"
+    },
+    {
+      "id": "carried-tabs",
+      "kind": "dealt",
+      "label": "Carried tabs",
+      "thesis": "The server's web page grown into a cockpit: the same header and tab bar, Run as home, one big state card with room to breathe.",
+      "palette": ["#10b981", "#f9fafb", "#221e1f", "#e0283f"],
+      "materials": ["Gainsty-derived tokens", "Outfit", "soft card shadows", "single column"],
+      "viewport": "The web app's exact header — brand, four tabs, status pill, primary button — over a single column: hero state card, speed and memory summary side by side, plain-words log tail.",
+      "risk": "Familiar to web-UI users and the calmest of the three, but its low density scans slower for anyone watching several numbers at once.",
+      "html": ".impeccable/mocks/decision/carried-tabs.html",
+      "comp": ".impeccable/mocks/decision/carried-tabs.webp"
+    },
+    {
+      "id": "side-rail",
+      "kind": "dealt",
+      "label": "Side rail",
+      "thesis": "A desktop app's left rail: navigation and a live engine node that never leave the screen, with the work filling the rest.",
+      "palette": ["#10b981", "#ffffff", "#221e1f", "#e39b0b"],
+      "materials": ["Gainsty-derived tokens", "Outfit", "tinted rail", "content cards"],
+      "viewport": "A 220px rail — Run, Configure, Monitor, This PC — with a live status node pinned at its foot; the Run view fills the right: state header, control row, telemetry column, log tail.",
+      "risk": "The most desktop-native of the three, but the rail spends about a sixth of the window on every screen it serves.",
+      "html": ".impeccable/mocks/decision/side-rail.html",
+      "comp": ".impeccable/mocks/decision/side-rail.webp"
+    }
+  ],
+  "reroll": { "registers": ["safer", "bolder"] },
+  "buildPath": { "value": "code", "toggle": true },
+  "steer": true
+}

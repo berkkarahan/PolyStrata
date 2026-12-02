@@ -39,7 +39,23 @@ set "PY="
 py -3 -c "import sys" >nul 2>nul && set "PY=py -3"
 if not defined PY python -c "import sys" >nul 2>nul && set "PY=python"
 if not defined PY (echo Python 3.10+ is needed & exit /b 1)
+rem uv makes the environment and installs into it when it is here (a uv venv keeps no pip, so uv
+rem is then also the installer). Python's own venv and pip are the fallback.
+set "UV="
+where uv >nul 2>nul && set "UV=uv"
+rem uv_bootstrap.py keeps its copy in terminal\.uv (and an older layout kept one beside SRC).
+if not defined UV if exist "%~dp0..\..\.uv\uv.exe" set "UV=%~dp0..\..\.uv\uv.exe"
+if not defined UV if exist "%~dp0..\..\..\.uv\uv.exe" set "UV=%~dp0..\..\..\.uv\uv.exe"
+if defined UV goto have_uv
 if not exist "%ROCM_VENV%\Scripts\python.exe" %PY% -m venv "%ROCM_VENV%" || exit /b 1
+goto venv_done
+:have_uv
+if exist "%ROCM_VENV%\Scripts\python.exe" goto venv_done
+set "BASE_PY="
+if exist "%~dp0..\..\.venv\Scripts\python.exe" set "BASE_PY=%~dp0..\..\.venv\Scripts\python.exe"
+if not defined BASE_PY if exist "%~dp0..\..\..\.venv\Scripts\python.exe" set "BASE_PY=%~dp0..\..\..\.venv\Scripts\python.exe"
+if defined BASE_PY ("%UV%" venv --python "%BASE_PY%" "%ROCM_VENV%") else ("%UV%" venv --managed-python --python 3.12 "%ROCM_VENV%") || exit /b 1
+:venv_done
 set "EXTRAS=libraries,devel"
 for %%A in (%STRATA_HIP_ARCHS:;= %) do set "EXTRAS=!EXTRAS!,device-%%A"
 set "STAMP=%ROCM_VENV%\strata-rocm.txt"
@@ -48,7 +64,11 @@ set "HAVE="
 if exist "%STAMP%" set /p HAVE=<"%STAMP%"
 if not "!HAVE!"=="!WANT!" if not "%STRATA_ROCM_KEEP%"=="1" (
   echo Installing ROCm %STRATA_ROCM_VERSION% [%EXTRAS%] into %ROCM_VENV% ...
-  "%ROCM_VENV%\Scripts\python.exe" -m pip install --disable-pip-version-check --index-url "%STRATA_ROCM_INDEX%" "rocm[%EXTRAS%]==%STRATA_ROCM_VERSION%" || exit /b 1
+  if defined UV (
+    "%UV%" pip install --python "%ROCM_VENV%\Scripts\python.exe" --index-url "%STRATA_ROCM_INDEX%" "rocm[!EXTRAS!]==%STRATA_ROCM_VERSION%" || exit /b 1
+  ) else (
+    "%ROCM_VENV%\Scripts\python.exe" -m pip install --disable-pip-version-check --index-url "%STRATA_ROCM_INDEX%" "rocm[!EXTRAS!]==%STRATA_ROCM_VERSION%" || exit /b 1
+  )
   "%ROCM_VENV%\Scripts\python.exe" -m rocm_sdk init || exit /b 1
   >"%STAMP%" echo !WANT!
 )

@@ -28,7 +28,8 @@ their real weights. `qwen36-strata` keeps its separate `strata-q36` executable a
 ## 1. Check the PC
 
 The quickest way is setup's own check, which prints the GPU or GPUs, driver, RAM, CPU, free disk and whether this PC can
-run PolyStrata. It installs nothing except Python and the `terminal/.venv` it needs to run:
+run PolyStrata. It installs nothing except the pinned uv (which brings its own Python) and the `terminal/.venv` it needs
+to run:
 
 ```
 Windows:  START-HERE.bat --check
@@ -146,8 +147,10 @@ The flags (all of them: `START-HERE.bat --help`):
 your shell. Start it separately in step 6.
 
 Notes:
-- **Linux:** setup uses `sudo apt` (or dnf/pacman) to install Python with venv if it is missing, and on AMD may need
-  `build-essential` and `git`. You cannot type the user's password: if a `sudo` step is needed, ask the user to run it
+- **Linux:** setup normally makes `terminal/.venv` with uv (a pinned, checksum-verified download when uv is not
+  installed; uv brings its own Python). Only when uv cannot be fetched (offline) does setup fall back to `sudo apt`
+  (or dnf/pacman) to install Python with venv, and on AMD it may need `build-essential` and `git`. You cannot type the
+  user's password: if a `sudo` step is needed, ask the user to run it
   (for example `sudo apt install python3-venv build-essential git`) and then rerun setup.
 - **AMD on Linux:** setup installs ROCm into `terminal/.venv` unless a system ROCm 7 exists, and compiles the engine for the card
   (10 to 20 minutes, once).

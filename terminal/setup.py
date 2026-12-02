@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """PolyStrata one-click setup and start (Windows and Linux, NVIDIA or AMD GPUs).
 
-    START-HERE.bat  (Windows)   /   ./setup.sh  (Linux)      - they install Python if needed and run this file
+    START-HERE.bat  (Windows)   /   ./setup.sh  (Linux)      - they make .venv with uv (uv brings its own Python,
+                    an installed Python is the fallback) and run this file
 
 The first time it asks four questions - which model (the original Qwen3.8-Flash-Next or the Swift 1.5 fine-tune),
 which size, how much context, and whether the model should also read images - then installs everything and starts the model on http://127.0.0.1:8080 (OpenAI- and Anthropic-compatible
@@ -88,6 +89,7 @@ from strata_control import sysinfo
 from strata_control.discovery import in_trash
 from strata_control import user_args
 from tools import hf_auth
+from tools import uv_bootstrap
 
 _ORIG_HF_URLOPEN = hf_auth.urlopen
 
@@ -3356,8 +3358,7 @@ def find_tool(name):
         except Exception:
             spec = name
         try:
-            run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
-                 "--force-reinstall", "--no-deps", spec])
+            run(pip_cmd() + ["--force-reinstall", "--no-deps", spec])
         except (Exception, SystemExit):
             return older
         runs, version = _tool_version(broken, name)
@@ -5083,10 +5084,21 @@ def pip_stamp_is_ours(stamp: Path) -> bool:
     return all(importlib.util.find_spec(m) is not None for m in ("numpy", "jinja2", "regex", "yaml"))
 
 
+def pip_cmd(py=None):
+    """The command that installs packages into a Python environment: uv when it is here (a uv-made
+    .venv keeps no pip, so uv is then the only installer), else the interpreter's own pip. `py`
+    names the environment's Python."""
+    py = str(py or sys.executable)
+    uv = uv_bootstrap.find(ROOT, say=say)
+    if uv is not None:
+        return [str(uv), "pip", "install", "--quiet", "--python", py]
+    return [py, "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
+
+
 def pip_install(packages, what, extra=()):
-    """pip install into .venv, skipped when the same list was installed before.  An install from before the pinned
-    requirements (#214) recorded bare names: those packages are kept as they are (nothing is reinstalled), and the
-    pinned dependencies it already has count as installed."""
+    """Package install into the environment (uv when it is here, else the interpreter's own pip), skipped when the same
+    list was installed before.  An install from before the pinned requirements (#214) recorded bare names: those
+    packages are kept as they are (nothing is reinstalled), and the pinned dependencies it already has count as installed."""
     if CONTROL:                                        # the app ships these (hash-locked); nothing is installed here
         missing = control_missing_packages()
         if missing:
@@ -5103,7 +5115,7 @@ def pip_install(packages, what, extra=()):
         return
     acquisition.require(what)
     say(f"  Installing {what} ...")
-    run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", *extra, *need])
+    run(pip_cmd() + [*extra, *need])
     stamp.write_text(json.dumps(sorted(set(have) | set(need)), indent=0))
     stamp.with_name(stamp.name + ".os").write_text(sys.platform, encoding="utf-8")
     ok(f"{what} installed")
@@ -6340,7 +6352,7 @@ def rocm_root(archs):
             warn(note)
     if have.get("version") != wheel or have.get("index") != index:
         say(f"  Installing ROCm {wheel} for AMD GPUs into .venv (AMD's TheRock wheels, ~10 GB, no sudo) ...")
-        pip = [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--index-url", index]
+        pip = pip_cmd() + ["--index-url", index]
         if have.get("version") == wheel:               # the same version for another GPU family: its own libraries
             run(pip + ["--force-reinstall", "--no-deps", f"rocm=={wheel}"])
         run(pip + [f"rocm[libraries,devel]=={wheel}"])
@@ -6387,7 +6399,11 @@ def rocm_win_root(archs):
     rocm_sdk = [str(py), "-m", "rocm_sdk"]
     if not py.exists():
         say(f"  Installing ROCm into {ROCM_WIN_VENV} (AMD's TheRock wheels for Windows, ~7 GB) ...")
-        run([sys.executable, "-m", "venv", str(venv)])
+        uv = uv_bootstrap.find(ROOT, say=say)
+        if uv is not None:
+            run([str(uv), "venv", "--python", sys.executable, str(venv)])
+        else:
+            run([sys.executable, "-m", "venv", str(venv)])
     root = None
     if sdk.exists():
         got = out(rocm_sdk + ["path", "--root"]).strip()
@@ -6405,8 +6421,8 @@ def rocm_win_root(archs):
     if missing:
         extras = "libraries,devel" + "".join(f",device-{a}" for a in archs)
         say(f"  Installing ROCm {ROCM_WIN_VERSION} for AMD GPUs into {ROCM_WIN_VENV} (AMD's TheRock wheels, ~7 GB) ...")
-        run([str(py), "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--index-url", ROCM_WIN_INDEX,
-             f"rocm[{extras}]=={ROCM_WIN_VERSION}"])
+        run(pip_cmd(py) + ["--index-url", ROCM_WIN_INDEX,
+                           f"rocm[{extras}]=={ROCM_WIN_VERSION}"])
         run(rocm_sdk + ["init"])
         got = out(rocm_sdk + ["path", "--root"]).strip()
         root = Path(got) if got else None
@@ -7614,7 +7630,8 @@ def ensure_build_tools():
         pip_install(missing, "CMake and Ninja build tools")
     cmake, ninja = find_tool("cmake"), find_tool("ninja")
     if cmake is None or ninja is None:
-        fail("cmake / ninja not found after installing them", "run: .venv python -m pip install -r requirements-build.txt")
+        fail("cmake / ninja not found after installing them",
+             "run: uv pip install -r requirements-build.txt (in the terminal folder: it installs into the .venv there)")
     return cmake, ninja
 
 
