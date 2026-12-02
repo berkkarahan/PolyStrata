@@ -102,6 +102,8 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .st-btn--secondary{background:transparent;color:var(--st-ink);border:1.5px solid var(--st-line)}
 .st-btn--secondary:hover{background:var(--st-surface-2)}
 .st-btn--danger{background:var(--st-danger-tint);color:var(--st-danger-text)}
+.st-btn--danger-outline{background:transparent;color:var(--st-danger-text);border:1.5px solid var(--st-danger)}
+.st-btn--danger-outline:hover{background:var(--st-danger-tint)}
 .st-btn--icon{width:36px;height:36px;padding:0;border-radius:10px;background:transparent;color:var(--st-ink-muted)}
 .st-btn--icon:hover{background:var(--st-surface-2);color:var(--st-ink)}
 .st-btn:disabled{opacity:.45;cursor:not-allowed}

@@ -75,7 +75,7 @@
           </label>
         </div>
         <h1 id="gx-model">&middot;</h1>
-        <p id="gx-status-line" class="gx-status">&middot;</p>
+        <p id="gx-status-line" class="gx-status" role="status">&middot;</p>
         <svg id="gx-spark" viewBox="0 0 240 36" preserveAspectRatio="none" aria-hidden="true">
           <polyline id="gx-spark-line" points="" fill="none" stroke="var(--st-accent)" stroke-width="2"/>
         </svg>
@@ -157,22 +157,51 @@
       <div class="gx-lab-row">
         <span class="gx-lab">Preset: <strong id="cfg-name">&middot;</strong></span>
         <span class="gx-header-btns">
-          <button class="st-btn st-btn--secondary" type="button" id="cfg-plan">Check what a start would do</button>
+          <details class="gx-menu" id="cfg-menu">
+            <summary class="st-btn st-btn--secondary">Preset actions</summary>
+            <div class="gx-menu__list">
+              <button type="button" id="cfg-new">New preset&hellip;</button>
+              <button type="button" id="cfg-copy">Duplicate&hellip;</button>
+              <button type="button" id="cfg-rename">Rename&hellip;</button>
+              <button type="button" id="cfg-delete" class="danger">Delete&hellip;</button>
+            </div>
+          </details>
           <button class="st-btn st-btn--primary" type="submit" id="cfg-save">Save</button>
         </span>
       </div>
       <p class="gx-note" id="cfg-msg" role="status"></p>
 
       <div class="st-card gx-fgroup">
-        <div class="gx-frow"><span class="gx-flab">Model</span><span id="cfg-model">&middot;</span></div>
-        <div class="gx-frow"><label class="gx-flab" for="cfg-context">Context</label>
-          <input class="st-input" id="cfg-context" type="number" min="1024" step="1024" placeholder="the recommendation for this PC"></div>
+        <div class="gx-lab-row">
+          <span class="gx-lab">What runs</span>
+          <span class="gx-note gx-models-count" id="cfg-models-count"></span>
+        </div>
+        <p class="gx-note" id="cfg-computer"></p>
+        <div class="gx-models-bar" id="cfg-models-bar" hidden>
+          <input class="st-input gx-models-search" id="cfg-model-search" type="search"
+                 placeholder="Filter models by name, family or size&hellip;" aria-label="Filter models">
+          <div class="gx-chips gx-model-filters" id="cfg-model-filters" role="group" aria-label="Filter models by status">
+            <button type="button" class="gx-filter on" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="gx-filter" data-filter="fits" aria-pressed="false">Fits</button>
+            <button type="button" class="gx-filter" data-filter="installed" aria-pressed="false">Installed</button>
+          </div>
+        </div>
+        <div class="gx-models" id="cfg-models" role="radiogroup" aria-label="Available models"></div>
+        <p class="gx-note" id="cfg-models-note" role="status"></p>
+      </div>
+
+      <div class="st-card gx-fgroup">
+        <span class="gx-lab">How much it keeps in mind</span>
+        <div class="gx-frow gx-frow--top"><span class="gx-flab" id="cfg-context-lab">Context</span>
+          <div class="gx-chips" id="cfg-contexts" role="radiogroup" aria-labelledby="cfg-context-lab"></div>
+          <p class="gx-note" id="cfg-context-note"></p>
+        </div>
         <div class="gx-frow"><label class="gx-flab" for="cfg-kv">K/V format</label>
           <select class="st-input" id="cfg-kv">
-            <option value="">Auto (the recommendation)</option><option value="int8">int8</option><option value="fp8">fp8</option>
+            <option value="">Auto (recommended)</option><option value="int8">int8</option>
+            <option value="q4_0">q4_0</option><option value="k8v4">k8v4</option><option value="fp16">fp16</option>
           </select></div>
-        <div class="gx-frow"><label class="gx-flab" for="cfg-parallel">Request slots</label>
-          <input class="st-input" id="cfg-parallel" type="number" min="1" max="32" placeholder="fit to the card"></div>
+        <p class="gx-note">Auto keeps the numbers small above an 8K context, as setup does.</p>
         <div class="gx-frow"><label class="gx-flab" for="cfg-draft">Drafting</label>
           <select class="st-input" id="cfg-draft">
             <option value="">Auto (recommended)</option><option value="mtp">MTP</option>
@@ -185,6 +214,8 @@
           <div class="gx-cards" id="cfg-cards"></div>
           <label class="gx-check"><input type="checkbox" id="cfg-gpus-auto" checked> Let the engine choose (all usable cards)</label>
         </div>
+        <div class="gx-frow"><label class="gx-flab" for="cfg-parallel">Request slots</label>
+          <input class="st-input" id="cfg-parallel" type="number" min="1" max="32" placeholder="fit to the card"></div>
       </div>
 
       <div class="st-card gx-fgroup">
@@ -202,15 +233,30 @@
           <input class="st-input" id="cfg-listen" type="text" placeholder="192.168.1.20"></div>
         <div class="gx-frow"><label class="gx-flab" for="cfg-key">API key</label>
           <input class="st-input" id="cfg-key" type="password" autocomplete="off" placeholder="">&nbsp;
-          <span class="gx-note" id="cfg-key-note"></span></div>
+          <span class="gx-note" id="cfg-key-note"></span>
+          <button class="gx-link" type="button" id="cfg-key-remove" hidden>Remove the key</button></div>
         <p class="gx-note" id="cfg-access-note"></p>
       </div>
 
       <details class="gx-adv">
-        <summary>Advanced: engine flags and settings, one per line as <code>key=value</code></summary>
+        <summary>Advanced: a custom context, engine flags and settings</summary>
+        <div class="gx-frow"><label class="gx-flab" for="cfg-context">Context, in tokens</label>
+          <input class="st-input" id="cfg-context" type="number" min="1024" step="1024" placeholder="the recommendation for this PC"></div>
+        <p class="gx-note">A number here overrides the context chosen above.</p>
         <textarea class="st-input" id="cfg-extra" rows="4" spellcheck="false" placeholder="--spec 4"></textarea>
         <p class="gx-note">These go to the engine as you typed them. A wrong line only shows up when you start.</p>
       </details>
+
+      <div class="gx-strip" id="cfg-strip">
+        <div class="gx-strip__info">
+          <span class="gx-lab">Before you start</span>
+          <div id="strip-lines" class="gx-plan-lines"></div>
+        </div>
+        <div class="gx-strip__act">
+          <span class="gx-note" id="strip-note" role="status"></span>
+          <button class="st-btn st-btn--primary" type="button" id="cfg-start">Start the engine</button>
+        </div>
+      </div>
     </form>
   </section>
 
@@ -253,6 +299,18 @@
 <p class="gx-banner" id="banner" hidden>
   This page is the desktop window's page. Open it with the app itself: <code>python terminal/gui/app.py</code>
 </p>
+
+<div class="gx-ask" id="ask" hidden role="dialog" aria-modal="true" aria-labelledby="ask-title">
+  <div class="gx-ask__card st-card">
+    <h2 id="ask-title"></h2>
+    <p id="ask-text"></p>
+    <input class="st-input" id="ask-input" hidden autocomplete="off" spellcheck="false">
+    <div class="gx-act">
+      <button class="st-btn st-btn--secondary" id="ask-cancel" type="button">Cancel</button>
+      <button class="st-btn st-btn--primary" id="ask-ok" type="button">OK</button>
+    </div>
+  </div>
+</div>
 
 <script src="gui.js"></script>
 </body>

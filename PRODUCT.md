@@ -34,7 +34,7 @@ Runs a model too big for the graphics card by juggling its experts between VRAM 
 - **Shell decision (confirmed):** the desktop GUI is a pywebview window (new Python dependency, packaged via `tools/packaging`) hosting hand-written HTML/CSS/JS from `terminal/gui/web/` — same no-build-step style as `terminal/serve/web/`. The GUI lives in `terminal/gui/`, never `app/`.
 - **Lifecycle ownership:** the GUI drives the engine only through `strata_control.runtime` (the same path the CLI uses) and reads live data from the server's HTTP API once it is up.
 - **Security:** the server stays on `127.0.0.1` unless the user explicitly enables LAN access with an API key; the UI warns when exposure is widened.
-- **v1 breadth (confirmed):** four surfaces — Run, Configure, Monitor, This PC. No chat, no in-app model downloads in v1 (missing engine/model shows plain-words setup guidance instead).
+- **v1 breadth (confirmed):** four surfaces — Run, Configure, Monitor, This PC. No chat, no download manager in v1: a start of a model that is not downloaded yet asks first with the launch wizard's own download question (what, how many GB, interrupted downloads continue); choosing a model in Configure says the size and the fit words, and the download itself stays the start flow's.
 - **Doc style (binding):** plain words, short sentences, non-technical users first; measured numbers say what they were measured on; no claim without a measurement.
 - **Undecided:** packaging entry point (shortcut name, START-HERE integration); whether the Monitor surface embeds the server page or re-renders its API.
 

@@ -30,6 +30,9 @@ td.log
 /.venv/
 /terminal/.uv/
 /.uv/
+# uv run in the terminal folder writes a lock beside the pyproject; the requirements files stay
+# the source of truth, so the lock stays local
+/terminal/uv.lock
 /terminal/build/
 /build/
 /engine/third_party/llama.cpp*

@@ -15,6 +15,10 @@ const state = {
   view: "run", preset: localStorage.getItem("gui.preset") || "",
   engine: null, server: null, hardware: null,
   speedHistory: [], lastEngineState: null, logTick: 0,
+  catalogRows: [], catalogReason: "", unavailableModels: [], computer: "",
+  modelFilter: "all", modelQuery: "",
+  contexts: null, draftPick: null, draftContext: null, keyRemove: false,
+  planTimer: 0, planKey: "", planSeq: 0, stripPlan: null,
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -48,6 +52,10 @@ function setView(name) {
   }
   if ((name === "pc" || name === "config") && !state.hardware)
     call("hardware").then((h) => { state.hardware = h; renderPC(); renderCards(h); }).catch(() => {});
+  if (name === "config") {
+    if (state.preset) { runStripPlan(); updateStripStart(); }
+    else fillDraft();                       // no preset yet: the form is a draft until Save names it
+  }
 }
 for (const tab of document.querySelectorAll(".st-tab")) tab.addEventListener("click", () => setView(tab.dataset.view));
 
@@ -150,6 +158,7 @@ function renderRun(st) {
   // meters that are true even before the server answers
   if (state.presetInfo) text("m-context", state.presetInfo.context ? Number(state.presetInfo.context).toLocaleString("en-US") : "\u2014");
   if (serving) renderLive(s);
+  if (state.view === "config") updateStripStart();
 }
 
 function renderLive(s) {
@@ -268,6 +277,7 @@ function renderCards(hw) {
   for (const g of gpus) {
     const row = document.createElement("label"); row.className = "gx-card-row";
     const cb = document.createElement("input"); cb.type = "checkbox"; cb.dataset.index = String(g.index); cb.disabled = $("cfg-gpus-auto").checked;
+    cb.addEventListener("change", schedulePlan);
     const name = document.createElement("span"); name.textContent = g.name || `card ${g.index}`;
     const size = document.createElement("span"); size.className = "num";
     size.textContent = g.vram_total_mib ? `${gb(g.vram_total_mib, 0)} GB` : "";
@@ -276,12 +286,258 @@ function renderCards(hw) {
 }
 $("cfg-gpus-auto").addEventListener("change", (e) => {
   for (const cb of document.querySelectorAll("#cfg-cards input")) cb.disabled = e.target.checked;
+  schedulePlan();
 });
+
+/* ------------------------------------------------------------------ the model chooser */
+
+const VERDICT_CLASS = { fits: "fits", slower: "warn", tight: "warn", disk: "warn", no: "err" };
+
+function ctxLabel(n) {
+  if (n >= 1048576 && n % 1048576 === 0) return (n / 1048576) + "M";
+  if (n % 1024 === 0) return (n / 1024) + "K";
+  return String(n);
+}
+
+function currentOnlyRow() {
+  const p = state.presetInfo || {};
+  if (p.model_path) return { own: true, family: p.family, model: null, title: String(p.model_path).split(/[\\/]/).pop() || "Your own model files",
+    about: "", installed: true, recommended: false, verdict: "", words: "", download_gb: 0, memory_gb: 0, fit_gb: 0, current: true };
+  if (p.family && p.model) return { own: false, family: p.family, model: p.model, title: `${p.model} (${p.family})`,
+    about: "", installed: false, recommended: false, verdict: "", words: "", download_gb: null, memory_gb: null, fit_gb: null, current: true };
+  return null;
+}
+
+function isPicked(r) {
+  if (r.own) return state.draftPick === "own";
+  return !!state.draftPick && state.draftPick !== "own" && state.draftPick.family === r.family && state.draftPick.model === r.model;
+}
+
+function modelMatchesFilter(r, filter) {
+  if (filter === "fits") return r.verdict === "fits" || !!r.own;
+  if (filter === "installed") return !!r.installed || !!r.own;
+  return true;
+}
+
+function modelMatchesQuery(r, tokens) {
+  if (!tokens.length) return true;
+  const hay = [r.title, r.family, r.family_title, r.model, r.about, r.words].filter(Boolean).join(" ").toLowerCase();
+  return tokens.every((tok) => hay.includes(tok));
+}
+
+function resetModelFilters() {
+  state.modelFilter = "all";
+  state.modelQuery = "";
+  const search = $("cfg-model-search");
+  if (search) search.value = "";
+  for (const btn of document.querySelectorAll("#cfg-model-filters .gx-filter")) {
+    const on = btn.dataset.filter === "all";
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(on));
+  }
+}
+
+function updateModelFilterUI(allRows, visibleCount) {
+  const bar = $("cfg-models-bar");
+  if (bar) bar.hidden = allRows.length <= 1;
+  const counts = {
+    all: allRows.length,
+    fits: allRows.filter((r) => modelMatchesFilter(r, "fits")).length,
+    installed: allRows.filter((r) => modelMatchesFilter(r, "installed")).length,
+  };
+  const labels = { all: "All", fits: "Fits", installed: "Installed" };
+  for (const btn of document.querySelectorAll("#cfg-model-filters .gx-filter")) {
+    const f = btn.dataset.filter;
+    const on = f === state.modelFilter;
+    btn.classList.toggle("on", on);
+    btn.setAttribute("aria-pressed", String(on));
+    if (labels[f]) btn.textContent = `${labels[f]} (${counts[f] ?? 0})`;
+  }
+  const filtered = state.modelFilter !== "all" || (state.modelQuery || "").trim() !== "";
+  text("cfg-models-count", !allRows.length ? ""
+    : filtered || visibleCount !== allRows.length ? `Showing ${visibleCount} of ${allRows.length} models`
+    : `${allRows.length} ${allRows.length === 1 ? "model" : "models"}`);
+}
+
+function renderModels() {
+  const rows = state.catalogRows || [];
+  const tokens = (state.modelQuery || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const visible = rows.filter((r) => modelMatchesFilter(r, state.modelFilter) && modelMatchesQuery(r, tokens));
+  updateModelFilterUI(rows, visible.length);
+  if (rows.length && !visible.length) {
+    const empty = document.createElement("div"); empty.className = "gx-models-empty";
+    const msg = document.createElement("span"); msg.textContent = "No models match this filter.";
+    const resetBtn = document.createElement("button"); resetBtn.type = "button"; resetBtn.className = "gx-link";
+    resetBtn.textContent = "Show all models";
+    resetBtn.addEventListener("click", () => { resetModelFilters(); renderModels(); });
+    empty.append(msg, resetBtn);
+    $("cfg-models").replaceChildren(empty);
+  } else {
+    $("cfg-models").replaceChildren(...visible.map((r) => {
+      const lab = document.createElement("label"); lab.className = "gx-model";
+      const input = document.createElement("input"); input.type = "radio"; input.name = "cfg-model-pick";
+      input.value = r.own ? "own" : `${r.family}:${r.model}`; input.checked = isPicked(r);
+      input.addEventListener("change", () => { if (input.checked) pickModel(r); });
+      const main = document.createElement("span"); main.className = "gx-model__main";
+      const titleRow = document.createElement("span"); titleRow.className = "gx-model__title-row";
+      const title = document.createElement("span"); title.className = "gx-model__title"; title.textContent = r.title;
+      titleRow.append(title);
+      if (r.experimental) {
+        const exp = document.createElement("span"); exp.className = "gx-tag"; exp.textContent = "experimental";
+        titleRow.append(exp);
+      }
+      main.append(titleRow);
+      if (r.about) {
+        const about = document.createElement("span"); about.className = "gx-model__about"; about.textContent = r.about;
+        main.append(about);
+      }
+      const words = document.createElement("span"); words.className = "gx-model__words " + (VERDICT_CLASS[r.verdict] || "");
+      words.textContent = r.sentence || r.words || (r.installed ? "on this computer" : "");
+      main.append(words);
+      const side = document.createElement("span"); side.className = "gx-model__side";
+      if (r.recommended) { const b = document.createElement("span"); b.className = "rec"; b.textContent = "Recommended"; side.append(b); }
+      if (r.current) { const c = document.createElement("span"); c.textContent = "this preset"; side.append(c); }
+      else if (r.installed) { const c = document.createElement("span"); c.textContent = "on this computer"; side.append(c); }
+      else if (r.download_gb) { const d = document.createElement("span"); d.textContent = `~${Math.round(r.download_gb)} GB to download`; side.append(d); }
+      const mem = !r.own ? (r.fit_gb || r.memory_gb) : 0;
+      if (mem) { const m = document.createElement("span"); m.textContent = `~${Math.round(mem)} GB RAM+VRAM`; side.append(m); }
+      lab.append(input, main, side);
+      return lab;
+    }));
+  }
+  const un = state.unavailableModels || [];
+  const parts = [];
+  if (state.catalogReason) parts.push(state.catalogReason);
+  if (un.length) parts.push(`Not available on this PC: ${un.slice(0, 3).map((u) => u.reason ? `${u.title} (${u.reason})` : u.title).join(", ")}.`);
+  text("cfg-models-note", parts.join(" "));
+}
+
+$("cfg-model-search").addEventListener("input", (e) => {
+  state.modelQuery = e.target.value;
+  renderModels();
+});
+$("cfg-model-filters").addEventListener("click", (e) => {
+  const btn = e.target.closest(".gx-filter");
+  if (!btn) return;
+  state.modelFilter = btn.dataset.filter || "all";
+  renderModels();
+});
+
+function pickModel(r) {
+  state.draftPick = r.own ? "own" : { family: r.family, model: r.model };
+  loadContexts();
+}
+
+function loadCatalog() {
+  state.catalogRows = currentOnlyRow() ? [currentOnlyRow()] : [];
+  state.catalogReason = ""; state.unavailableModels = [];
+  text("cfg-models-note", "Reading the model list\u2026");
+  renderModels();
+  call("catalog", state.preset).then((c) => {
+    state.computer = c.computer || "";
+    text("cfg-computer", c.available && c.computer ? "This PC: " + c.computer : "");
+    state.unavailableModels = c.unavailable_models || [];
+    if (c.available && c.gpus && c.gpus.length) {          // the catalog's own card reader knows
+      state.hardware = Object.assign({}, state.hardware || {}, { gpus: c.gpus });   // cards the shared reader missed
+      renderCards(state.hardware);
+      if (state.view === "pc") renderPC();
+    }
+    if (c.available) {
+      state.catalogRows = c.rows; state.catalogReason = "";
+      if (!state.draftPick && !state.presetInfo) {           // a fresh draft starts on the recommendation
+        const rec = c.rows.find((r) => r.recommended && !r.own) || c.rows.find((r) => !r.own);
+        if (rec) { state.draftPick = { family: rec.family, model: rec.model }; renderModels(); }
+      }
+    }
+    else { state.catalogRows = currentOnlyRow() ? [currentOnlyRow()] : []; state.catalogReason = c.reason || ""; }
+    renderModels();
+    loadContexts();
+  }).catch((err) => {
+    state.computer = ""; text("cfg-computer", ""); state.unavailableModels = [];
+    state.catalogRows = currentOnlyRow() ? [currentOnlyRow()] : [];
+    state.catalogReason = "The model list could not be read: " + err.message;
+    renderModels(); loadContexts();
+  });
+}
+
+/* ------------------------------------------------------------------ the context chips */
+
+function loadContexts() {
+  const pick = state.draftPick && state.draftPick !== "own" ? state.draftPick : null;
+  call("contexts", pick ? pick.family : null, pick ? pick.model : null).then((c) => {
+    state.contexts = c;
+    renderChips(); schedulePlan();
+  }).catch((err) => {
+    state.contexts = { available: false, reason: "The context sizes could not be read: " + err.message, sizes: [], recommended: null };
+    renderChips(); schedulePlan();
+  });
+}
+
+function renderChips() {
+  const box = $("cfg-contexts"); box.replaceChildren();
+  const c = state.contexts;
+  if (!c || !c.sizes || !c.sizes.length) {
+    text("cfg-context-note", (c && c.reason) || "Choose a model to see the context sizes it was trained for.");
+    return;
+  }
+  const chips = [{ tokens: null, label: "Auto", words: "the recommendation for this PC", recommended: false }].concat(c.sizes);
+  if (state.draftContext != null && !c.sizes.some((s) => s.tokens === state.draftContext))
+    chips.push({ tokens: state.draftContext, label: ctxLabel(state.draftContext), words: "", recommended: false });
+  for (const s of chips) {
+    const lab = document.createElement("label"); lab.className = "gx-chip";
+    const input = document.createElement("input"); input.type = "radio"; input.name = "cfg-context-pick";
+    input.value = s.tokens == null ? "" : String(s.tokens);
+    input.checked = s.tokens == null ? state.draftContext == null : state.draftContext === s.tokens;
+    input.addEventListener("change", () => { if (input.checked) { state.draftContext = s.tokens == null ? null : s.tokens; contextNote(); schedulePlan(); } });
+    const span = document.createElement("span");
+    const name = document.createElement("span"); name.textContent = s.label;
+    span.append(name);
+    if (s.recommended) { const r = document.createElement("span"); r.className = "rec"; r.textContent = "recommended"; span.append(r); }
+    span.title = s.words || "";
+    lab.append(input, span);
+    box.append(lab);
+  }
+  contextNote();
+}
+
+function contextNote() {
+  const c = state.contexts;
+  if (state.draftContext == null) {
+    const rec = c && c.recommended;
+    const hit = rec != null && c.sizes ? c.sizes.find((s) => s.tokens === rec) : null;
+    text("cfg-context-note", rec != null ? `Auto \u2014 the recommendation for this PC is ${ctxLabel(rec)}${hit && hit.words ? ` (${hit.words})` : ""}.`
+      : "Auto \u2014 the recommendation for this PC.");
+  } else {
+    const hit = c && c.sizes ? c.sizes.find((s) => s.tokens === state.draftContext) : null;
+    text("cfg-context-note", hit ? `${hit.label} \u00b7 ${hit.words}` : `${ctxLabel(state.draftContext)} tokens`);
+  }
+  const adv = $("cfg-context");
+  if (document.activeElement !== adv) adv.value = state.draftContext == null ? "" : String(state.draftContext);
+}
+
+function fillDraft() {
+  /* no preset yet: the form holds a draft until Save names it (the chooser and the strip work the same) */
+  state.presetInfo = null;
+  state.draftPick = null; state.draftContext = null; state.keyRemove = false;
+  state.planKey = ""; state.stripPlan = null; state.planSeq++;
+  text("cfg-name", "(new)");
+  $("cfg-kv").value = ""; $("cfg-parallel").value = ""; $("cfg-draft").value = "";
+  $("cfg-port").value = 8095; $("cfg-access").value = "local"; $("cfg-listen").value = "";
+  $("cfg-listen-row").hidden = true;
+  $("cfg-key").value = ""; text("cfg-key-note", "no key"); $("cfg-key-remove").hidden = true;
+  $("cfg-extra").value = "";
+  accessNote();
+  resetModelFilters();
+  if (state.hardware) renderCards(state.hardware);
+  loadCatalog();
+}
 
 function fillConfig(p) {
   text("cfg-name", p.name);
-  text("cfg-model", (p.family && p.model) ? `${p.model} (${p.family})` : (p.model || "\u2014"));
-  $("cfg-context").value = p.context ?? "";
+  state.presetInfo = p;
+  state.draftPick = p.model_path ? "own" : (p.family && p.model ? { family: p.family, model: p.model } : null);
+  state.draftContext = p.context ?? null;
+  state.keyRemove = false; state.planKey = ""; state.stripPlan = null; state.planSeq++;
   $("cfg-kv").value = p.kv ?? "";
   $("cfg-parallel").value = p.parallel ?? "";
   $("cfg-draft").value = p.drafting ?? "";
@@ -291,10 +547,12 @@ function fillConfig(p) {
   $("cfg-listen-row").hidden = $("cfg-access").value !== "address";
   $("cfg-key").value = "";
   text("cfg-key-note", p.api_key === "set" ? "a key is set" : "no key");
+  $("cfg-key-remove").hidden = p.api_key !== "set";
   $("cfg-extra").value = Object.entries(p.extra || {}).map(([k, v]) => `${k}=${v}`).join("\n");
   accessNote();
-  state.presetInfo = p;
+  resetModelFilters();
   if (state.hardware) renderCards(state.hardware);
+  loadCatalog();
 }
 function accessNote() {
   const a = $("cfg-access").value;
@@ -306,15 +564,30 @@ function accessNote() {
   note.style.color = a === "local" ? "" : "var(--st-warn-text)";
 }
 $("cfg-access").addEventListener("change", () => {
-  $("cfg-listen-row").hidden = $("cfg-access").value !== "address"; accessNote();
+  $("cfg-listen-row").hidden = $("cfg-access").value !== "address"; accessNote(); schedulePlan();
 });
+$("cfg-key-remove").addEventListener("click", () => {
+  state.keyRemove = true;
+  $("cfg-key").value = "";
+  text("cfg-key-note", "the saved key is removed when you save");
+  schedulePlan();
+});
+$("cfg-context").addEventListener("input", () => {
+  const n = parseInt($("cfg-context").value, 10);
+  const v = isFinite(n) && n >= 1024 ? n : null;
+  if (v !== state.draftContext) { state.draftContext = v; renderChips(); schedulePlan(); }
+});
+for (const id of ["cfg-kv", "cfg-draft", "cfg-parallel", "cfg-port", "cfg-listen", "cfg-extra"]) {
+  $(id).addEventListener("input", schedulePlan);
+  $(id).addEventListener("change", schedulePlan);
+}
 
-$("cfg-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  if (!state.preset) return;
+/* ------------------------------------------------------------------ the choices, saved */
+
+function collectPatch() {
   const int = (v) => { const n = parseInt(v, 10); return isFinite(n) ? n : null; };
   const patch = {
-    context: int($("cfg-context").value), kv: $("cfg-kv").value || null,
+    context: state.draftContext, kv: $("cfg-kv").value || null,
     parallel: int($("cfg-parallel").value), drafting: $("cfg-draft").value || null,
     gpus: $("cfg-gpus-auto").checked ? null
       : [...document.querySelectorAll("#cfg-cards input:checked")].map((cb) => parseInt(cb.dataset.index, 10)),
@@ -322,17 +595,203 @@ $("cfg-form").addEventListener("submit", (e) => {
     listen: $("cfg-access").value === "address" ? ($("cfg-listen").value || null) : null,
     extra: {},
   };
+  if (state.draftPick && state.draftPick !== "own") {
+    patch.family = state.draftPick.family;
+    patch.model = state.draftPick.model;
+    patch.model_path = null;                  // a catalog model replaces the own-files path
+  }
   if ($("cfg-key").value.trim()) patch.api_key = $("cfg-key").value.trim();
+  else if (state.keyRemove) patch.api_key = null;
   for (const line of $("cfg-extra").value.split("\n")) {
     const i = line.indexOf("=");
     if (i > 0) patch.extra[line.slice(0, i).trim()] = line.slice(i + 1).trim();
   }
-  call("save_preset", state.preset, patch).then(() => {
+  return patch;
+}
+
+function suggestedName() {
+  const pick = state.draftPick && state.draftPick !== "own" ? state.draftPick.model : "";
+  return pick ? `${pick}${state.draftContext ? " " + ctxLabel(state.draftContext) : ""}` : "New preset";
+}
+
+$("cfg-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const finish = (name) => call("save_preset", name, collectPatch()).then(() => {
     text("cfg-msg", "Saved. The next start uses these choices.");
+    state.keyRemove = false;
     setTimeout(() => text("cfg-msg", ""), 4000);
-    return refreshPresets();
+    return selectPreset(name);
   }).catch((err) => text("cfg-msg", "The preset could not be saved: " + err.message));
+  if (state.preset) return finish(state.preset);
+  ask({ title: "Name this preset", text: "The choices on this form are saved under the name you type.",
+        input: true, value: suggestedName(), ok: "Save" })
+    .then((name) => { if (name) finish(name); });
 });
+
+/* ------------------------------------------------------------------ the consequence strip */
+
+function schedulePlan() {
+  if (state.view !== "config") return;
+  clearTimeout(state.planTimer);
+  state.planTimer = setTimeout(runStripPlan, 400);
+}
+
+function runStripPlan() {
+  if (state.view !== "config") return;
+  const patch = collectPatch();
+  const key = JSON.stringify(patch);
+  if (key === state.planKey) return;
+  state.planKey = key;
+  if (!state.stripPlan) {                                   // the first plan takes a moment: say so
+    const span = document.createElement("span");
+    span.textContent = "Working out what a start would do\u2026";
+    $("strip-lines").replaceChildren(span);
+  }
+  const seq = ++state.planSeq;
+  call("plan_choices", state.preset || null, patch).then((p) => {
+    if (seq === state.planSeq) renderStrip(p);
+  }).catch((err) => {
+    if (seq === state.planSeq) renderStrip({ blocked: { text: "The plan could not be checked: " + err.message, next: "" } });
+  });
+}
+
+function renderStrip(p) {
+  state.stripPlan = p || null;
+  const rows = [];
+  const blocked = p && p.blocked;
+  if (blocked) {
+    rows.push({ text: blocked.text, level: "err" });
+    if (blocked.next) rows.push({ text: blocked.next, level: "" });
+  }
+  for (const e of ((p && p.events) || []).slice(-6)) if (e.text && e.stage !== "config") rows.push({ text: e.text, level: e.level });
+  for (const w of ((p && p.warnings) || [])) rows.push({ text: w, level: "warn" });
+  $("strip-lines").replaceChildren(...rows.map((r) => {
+    const span = document.createElement("span");
+    const t = r.text.toLowerCase();
+    span.className = r.level === "warn" || t.includes("tight") ? "warn" : r.level === "error" ? "err"
+      : (t.includes("fits:") || t.includes("recommended")) ? "good" : "";
+    span.textContent = r.text;
+    return span;
+  }));
+  const dl = p && p.download && typeof p.download.gb === "number" ? p.download : null;
+  text("strip-note", dl && dl.gb >= 0.05 ? `A start downloads about ${Math.round(dl.gb)} GB.` : "");
+  updateStripStart();
+}
+
+function updateStripStart() {
+  const btn = $("cfg-start");
+  if (!btn) return;
+  const shown = state.lastEngineState;
+  btn.classList.remove("st-btn--primary", "st-btn--secondary", "st-btn--danger-outline");
+  const dl = state.view === "config" && state.stripPlan && state.stripPlan.download
+    && state.stripPlan.download.gb >= 0.05 ? state.stripPlan.download : null;
+  if (shown === "running" || shown === "ready") { btn.classList.add("st-btn--danger-outline"); text("cfg-start", "Stop the engine"); }
+  else if (shown === "starting") { btn.classList.add("st-btn--secondary"); text("cfg-start", "Cancel the start"); }
+  else if (dl) { btn.classList.add("st-btn--primary"); text("cfg-start", `Download ~${Math.round(dl.gb)} GB and start`); }
+  else { btn.classList.add("st-btn--primary"); text("cfg-start", shown === "failed" ? "Try again" : "Start the engine"); }
+}
+
+/* ------------------------------------------------------------------ preset actions */
+
+function selectPreset(name) {
+  state.preset = name; localStorage.setItem("gui.preset", name);
+  state.server = null; state.speedHistory = []; state.lastEngineState = null;
+  return refreshPresets(true).then(loadConfig);
+}
+
+function askName(title, body, value) {
+  return ask({ title, text: body, input: true, value: value || "", ok: "Save" });
+}
+
+function closeMenu() { const m = $("cfg-menu"); if (m) m.open = false; }
+document.addEventListener("click", (e) => {
+  const m = $("cfg-menu");
+  if (m && m.open && !m.contains(e.target)) m.open = false;
+});
+
+$("cfg-new").addEventListener("click", () => {
+  closeMenu();
+  askName("New preset", "A name for the new preset. It starts with the choices on this form, without the API key.", "")
+    .then((name) => {
+      if (!name) return;
+      const patch = collectPatch();
+      delete patch.api_key;
+      call("save_preset", name, patch).then(() => selectPreset(name))
+        .catch((err) => text("cfg-msg", "The preset could not be saved: " + err.message));
+    });
+});
+$("cfg-copy").addEventListener("click", () => {
+  closeMenu();
+  if (!state.preset) return text("cfg-msg", "There is no preset to copy yet. Save this draft first.");
+  askName("Duplicate the preset", `A name for the copy of "${state.preset}". Its API key comes along.`, (state.preset || "") + " copy")
+    .then((name) => {
+      if (!name) return;
+      call("presets_copy", state.preset, name).then((r) => {
+        if (r && r.ok === false) return text("cfg-msg", r.error || "The preset could not be copied.");
+        return selectPreset(name);
+      }).catch((err) => text("cfg-msg", "The preset could not be copied: " + err.message));
+    });
+});
+$("cfg-rename").addEventListener("click", () => {
+  closeMenu();
+  if (!state.preset) return text("cfg-msg", "There is no preset to rename yet. Save this draft first.");
+  askName("Rename the preset", "The new name; the choices stay as they are.", state.preset || "")
+    .then((name) => {
+      if (!name || name === state.preset) return;
+      call("presets_rename", state.preset, name).then((r) => {
+        if (r && r.ok === false) return text("cfg-msg", r.error || "The preset could not be renamed.");
+        return selectPreset(name);
+      }).catch((err) => text("cfg-msg", "The preset could not be renamed: " + err.message));
+    });
+});
+$("cfg-delete").addEventListener("click", () => {
+  closeMenu();
+  if (!state.preset) return text("cfg-msg", "There is no preset to delete yet.");
+  ask({ title: "Delete the preset?", text: `"${state.preset}" and its choices are removed. The engine and the model files are not touched.`,
+        ok: "Delete", danger: true })
+    .then((yes) => {
+      if (!yes) return;
+      call("presets_delete", state.preset).then((r) => {
+        if (r && r.ok === false) return text("cfg-msg", r.error || "The preset could not be deleted.");
+        state.preset = ""; localStorage.setItem("gui.preset", "");
+        return refreshPresets(true).then(() => { if (!state.preset) fillDraft(); else loadConfig(); });
+      }).catch((err) => text("cfg-msg", "The preset could not be deleted: " + err.message));
+    });
+});
+
+/* ------------------------------------------------------------------ the question card */
+
+function ask(opts) {
+  return new Promise((resolve) => {
+    const box = $("ask"), ok = $("ask-ok"), input = $("ask-input");
+    $("ask-title").textContent = opts.title || "";
+    $("ask-text").textContent = opts.text || "";
+    input.hidden = !opts.input;
+    input.value = opts.value || "";
+    ok.textContent = opts.ok || "OK";
+    ok.classList.remove("st-btn--primary", "st-btn--danger");
+    ok.classList.add(opts.danger ? "st-btn--danger" : "st-btn--primary");
+    box.hidden = false;
+    (opts.input ? input : ok).focus();
+    if (opts.input && input.value) input.select();
+    const done = (val) => {
+      box.hidden = true;
+      document.removeEventListener("keydown", onKey, true);
+      ok.removeEventListener("click", onOk);
+      $("ask-cancel").removeEventListener("click", onCancel);
+      resolve(val);
+    };
+    const onOk = () => done(opts.input ? input.value.trim() : true);
+    const onCancel = () => done(null);
+    const onKey = (e) => {
+      if (e.key === "Escape") { e.stopPropagation(); done(null); }
+      else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); onOk(); }
+    };
+    document.addEventListener("keydown", onKey, true);
+    ok.addEventListener("click", onOk);
+    $("ask-cancel").addEventListener("click", onCancel);
+  });
+}
 
 /* ------------------------------------------------------------------ monitor */
 function renderMonitor(s) {
@@ -396,21 +855,45 @@ function renderPC() {
 }
 
 /* ------------------------------------------------------------------ actions */
-$("go").addEventListener("click", () => {
+function primaryAction(preset) {
   const shown = state.lastEngineState;
-  if (shown === "running" || shown === "ready") {
-    const inFlight = state.server && state.server.status && state.server.status.activity
-      ? state.server.status.activity.in_flight : 0;
-    if (inFlight > 0 && !window.confirm(`A request is still running (${inFlight}). Stop anyway?`)) return;
-    call("stop", state.preset).catch((err) => text("gx-status-line", "The engine could not be stopped: " + err.message));
-  } else if (shown === "starting") {
-    call("stop", state.preset).catch(() => {});
+  if (shown === "running" || shown === "ready" || shown === "starting") {
+    if (!preset) return;
+    if (shown === "running" || shown === "ready") {
+      const inFlight = state.server && state.server.status && state.server.status.activity
+        ? state.server.status.activity.in_flight : 0;
+      const doStop = () => call("stop", preset).catch((err) => text("gx-status-line", "The engine could not be stopped: " + err.message));
+      if (inFlight > 0) ask({ title: "Stop the engine?", text: `A request is still running (${inFlight}).`, ok: "Stop anyway", danger: true })
+        .then((yes) => { if (yes) doStop(); });
+      else doStop();
+    } else call("stop", preset).catch(() => {});
   } else {
-    call("start", state.preset).then((r) => {
+    const dl = state.view === "config" && state.stripPlan && state.stripPlan.download
+      && state.stripPlan.download.gb >= 0.05 ? state.stripPlan.download : null;
+    const go = (name) => call("start", name).then((r) => {
       if (!r.ok) text("gx-status-line", r.error || "The start did not begin.");
     }).catch((err) => text("gx-status-line", "The start did not begin: " + err.message));
+    const begin = (name) => {
+      if (dl) ask({ title: `Download about ${Math.round(dl.gb)} GB?`,
+                    text: (dl.text || "This model is not on this computer yet.") + " An interrupted download continues where it stopped.",
+                    ok: "Download and start" })
+        .then((yes) => { if (yes) go(name); });
+      else go(name);
+    };
+    if (preset) return begin(preset);
+    ask({ title: "Name this preset", text: "The choices on this form are saved under the name you type, then the start begins.",
+          input: true, value: suggestedName(), ok: "Save and start" })
+      .then((name) => {
+        if (!name) return null;
+        const patch = collectPatch();
+        delete patch.api_key;
+        return call("save_preset", name, patch).then(() => selectPreset(name)).then(() => name);
+      })
+      .then((name) => { if (name) begin(name); });
   }
-});
+}
+$("go").addEventListener("click", () => primaryAction(state.preset));
+$("cfg-start").addEventListener("click", () => primaryAction(state.preset));
 $("go-configure").addEventListener("click", () => setView("config"));
 $("btn-plan").addEventListener("click", () => {
   if (!state.preset) return;
@@ -423,11 +906,7 @@ $("btn-open-docs").addEventListener("click", () => call("open_docs").catch(() =>
 $("pc-docs").addEventListener("click", () => call("open_docs").catch(() => {}));
 $("btn-recheck").addEventListener("click", () => refreshPresets(true));
 $("req-more").addEventListener("click", () => setView("monitor"));
-$("preset-select").addEventListener("change", (e) => {
-  state.preset = e.target.value; localStorage.setItem("gui.preset", state.preset);
-  state.server = null; state.speedHistory = []; state.lastEngineState = null;
-  loadConfig();
-});
+$("preset-select").addEventListener("change", (e) => selectPreset(e.target.value));
 
 /* ------------------------------------------------------------------ refresh loop */
 function refreshPresets(keep) {

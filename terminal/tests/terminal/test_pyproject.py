@@ -1,6 +1,7 @@
 """The checked-in pyproject.toml is the generated image of the requirements files: a pin changed
 without regenerating fails here, and every generated pin is exactly the requirements pin."""
 
+import json
 import re
 import sys
 import unittest
@@ -44,6 +45,12 @@ class GeneratedImage(unittest.TestCase):
         self.assertNotRegex(self.text, r"(?m)^\[build-system\]")
         self.assertIn("package = false", self.text)
         self.assertIn('requires-python = ">=3.10"', self.text)
+
+    def test_the_version_is_the_release_the_docs_describe(self):
+        """A static version so uv never calls a build backend for this folder (uv issue #22932);
+        it must stay the Terminal version of the release the docs describe."""
+        release = json.loads((ROOT.parent / "docs" / "data" / "release.json").read_text(encoding="utf-8"))
+        self.assertIn(f'version = "{release["terminal_version"]}"', self.text)
 
     def test_the_uv_pins_of_the_launchers_and_the_module_agree(self):
         """One pinned uv release: setup.sh, START-HERE.bat and tools/uv_bootstrap.py say the same

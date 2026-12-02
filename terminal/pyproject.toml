@@ -5,8 +5,8 @@
 
 [project]
 name = "polystrata-terminal"
+version = "0.2.20"
 requires-python = ">=3.10"
-dynamic = ["version"]
 dependencies = [
     'numpy==2.5.3; python_version >= "3.12"',
     'numpy==2.4.6; python_version == "3.11"',

@@ -2,7 +2,10 @@
 
 requirements*.txt stay the hand-edited source (their comments, reasons and per-Python pins);
 this regenerates their image for tools that read a pyproject: uv, and a `pip check` of what a
-source checkout should have. The pins are the same ones, verbatim, markers included.
+source checkout should have. The pins are the same ones, verbatim, markers included. The [project]
+version comes from docs/data/release.json: nothing builds this folder, but with a dynamic version
+uv runs a build backend even for a virtual project (uv issue #22932), so the file carries a static
+one.
 
 Run it after changing any pin (any Python 3.10+ works; the file is deterministic):
 
@@ -12,10 +15,12 @@ tests/terminal/test_pyproject.py regenerates it in memory and fails while the ch
 is out of date, so a pin cannot drift apart from its pyproject image.
 """
 
+import json
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+RELEASE = ROOT.parent / "docs" / "data" / "release.json"
 
 REQUIREMENTS = ("requirements.txt",)                      # -> [project].dependencies
 EXTRAS = ("requirements-monitor.txt", "requirements-gui.txt", "requirements-dev.txt",
@@ -36,6 +41,14 @@ def parse(path: Path) -> list:
     return out
 
 
+def terminal_version() -> str:
+    """The Terminal version from docs/data/release.json (the release the current docs describe)."""
+    version = json.loads(RELEASE.read_text(encoding="utf-8")).get("terminal_version")
+    if not version:
+        raise RuntimeError("docs/data/release.json has no terminal_version; it feeds the pyproject version")
+    return version
+
+
 def render() -> str:
     def block(reqs, indent="    "):
         return "\n".join(f'{indent}{req!r},' for req in reqs) or f'{indent}# none yet'
@@ -49,8 +62,10 @@ def render() -> str:
         "",
         "[project]",
         'name = "polystrata-terminal"',
+        # A static version, not dynamic = ["version"]: with a dynamic version uv runs the build
+        # backend even though package = false below says this folder is never built (uv #22932).
+        f'version = "{terminal_version()}"',
         'requires-python = ">=3.10"',
-        'dynamic = ["version"]',
         "dependencies = [",
         block(deps),
         "]",
