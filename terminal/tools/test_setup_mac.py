@@ -749,16 +749,18 @@ class SmallerModelCatalog(unittest.TestCase):
 
     def test_uses_shared_family_sizes_and_filenames(self):
         catalog = M.smaller_model_catalog()
-        self.assertEqual(set(catalog), {f for f,d in setup.FAMILIES.items() if d.get("engine")=="poly"})
+        shared = {**setup.FAMILIES, **setup.QWEN4_FAMILIES}
+        self.assertEqual(set(catalog), {f for f,d in shared.items() if d.get("engine")=="poly"})
         for family, entry in catalog.items():
             self.assertTrue(entry["metal_ready"])
             self.assertFalse(entry["model_validated"])
             self.assertEqual(set(entry["models"]), set(setup.family_models(family)))
             for model, spec in entry["models"].items():
-                self.assertEqual(spec["files"][0], setup.model_file(setup.FAMILIES[family], model, 1))
+                self.assertEqual(spec["files"][0], setup.model_file(shared[family], model, 1))
                 self.assertGreater(spec["download_gb"], 0)
         self.assertIn("QAD-Q4_0", catalog["lfm25"]["models"])
         self.assertIn("APEX-I-MINI", catalog["ornith"]["models"])
+        self.assertIn("UD-IQ2_XS", catalog["qwen4"]["models"])
 
     def test_listing_needs_no_hardware_or_downloads(self):
         with mock.patch.object(M.S, "say") as say, \
@@ -775,10 +777,11 @@ class SmallerModelSetup(unittest.TestCase):
 
     def test_existing_files_keep_shared_server_features(self):
         from contextlib import ExitStack
+        shared = {**setup.FAMILIES, **setup.QWEN4_FAMILIES}
         for family, model in [(f,m) for f in M.MAC_POLY_FAMILIES for m in setup.family_models(f)]:
             with self.subTest(family=family, model=model), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                 root = Path(tmp)
-                fam = setup.FAMILIES[family]
+                fam = shared[family]
                 spec = setup.family_models(family)[model]
                 names = [setup.model_file(fam, model, i) for i in range(1, setup.model_shards(fam, model)+1)]
                 if spec.get("draft_model"):
@@ -837,18 +840,22 @@ class SmallerModelSetup(unittest.TestCase):
                 self.assertIn("--conversation-cache-mib", cfg["args"])
                 self.assertEqual(cfg["args"][cfg["args"].index("--model")+1], str(root/names[0]))
                 if spec.get("draft_model"):
-                    self.assertIn("--draft-model", cfg["args"])
+                    if family == "inkling" and cfg["parallel"] >= 2:
+                        self.assertNotIn("--draft-model", cfg["args"])
+                    else:
+                        self.assertIn("--draft-model", cfg["args"])
                 self.assertNotIn("--pack", cfg["args"])
 
-    def test_inkling_takes_a_measured_size_that_fits_and_reads_pictures_on_the_cpu(self):
+    def test_inkling_takes_a_measured_size_that_fits_and_reads_pictures_with_metal(self):
         from contextlib import ExitStack
         family = "inkling"
         fam = setup.FAMILIES[family]
         mmproj_name = fam["mmproj"]
-        # (unified memory in GB, what --vision asks) -> the size, the "vision" section's gpu, max_tokens, threads
-        cases = [(256, "yes", "UD-Q3_K_XL"), (32, "gpu", "UD-Q3_K_XL"), (24, "cpu", "UD-Q2_K_XL"), (16, "no", "UD-Q2_K_XL")]
-        for ram, vision, want in cases:
-            with self.subTest(ram=ram, vision=vision), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        # (unified memory in GB, what --vision asks, --parallel) -> the size, the "vision" section's gpu, max_tokens, threads
+        # Single-stream keeps the drafter; --parallel >= 2 enables Metal batching and disables the drafter.
+        cases = [(256, "yes", "IQ3_S", 1), (32, "gpu", "IQ3_S", 2), (24, "cpu", "IQ3_S", 1), (16, "no", "UD-Q2_K_XL", 4)]
+        for ram, vision, want, par in cases:
+            with self.subTest(ram=ram, vision=vision, par=par), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                 root = Path(tmp)
                 for m in setup.family_models(family):
                     (root / setup.model_file(fam, m, 1)).write_bytes(b"fixture")
@@ -883,22 +890,27 @@ class SmallerModelSetup(unittest.TestCase):
                 for fn in ("say", "ok", "step"):
                     patch(setup, fn)
                 rc = M.main(["--family", family, "--gguf-dir", str(root), "--yes", "--no-start", "--no-download-models",
-                             "--vision", vision, "--parallel", "2"])
+                             "--vision", vision, "--parallel", str(par)])
                 self.assertEqual(rc, 0)
                 cfg = write.call_args.args[1]
                 self.assertEqual(cfg["args"][cfg["args"].index("--model") + 1], str(root / setup.model_file(fam, want, 1)))
-                self.assertEqual(cfg["args"][cfg["args"].index("--draft-model") + 1], str(root / draft_name))
-                self.assertEqual(cfg["parallel"], 1)   # one request at a time, whatever was asked
+                self.assertEqual(cfg["parallel"], par)
+                if par >= 2:
+                    self.assertNotIn("--draft-model", cfg["args"])
+                else:
+                    self.assertEqual(cfg["args"][cfg["args"].index("--draft-model") + 1], str(root / draft_name))
                 if vision == "no":
                     self.assertNotIn("vision", cfg)
                     continue
-                # the inkling2v tower has no Metal kernels: the CPU tower, a prompt batch's 1,024 rows at most
-                self.assertEqual(cfg["vision"]["gpu"], False)
+                # inkling2v runs on Metal when vision is yes/gpu, and on CPU only when --vision cpu is requested
+                self.assertEqual(cfg["vision"]["gpu"], vision != "cpu")
                 self.assertEqual(cfg["vision"]["max_tokens"], 1024)
-                self.assertEqual(cfg["vision"]["threads"], 24)
+                if vision == "cpu":
+                    self.assertEqual(cfg["vision"]["threads"], 24)
+                else:
+                    self.assertNotIn("threads", cfg["vision"])
                 self.assertEqual(Path(cfg["vision"]["mmproj"]), root / mmproj_name)
-                if vision == "gpu":
-                    self.assertTrue(any("no Metal kernels" in str(c.args[0]) for c in warns.call_args_list))
+                self.assertFalse(any("no Metal kernels" in str(c.args[0]) for c in warns.call_args_list))
 
     def test_no_download_models_also_covers_missing_draft(self):
         import argparse
@@ -938,7 +950,7 @@ class FullCatalog(unittest.TestCase):
 
     def test_every_family_and_quant_uses_the_shared_catalog(self):
         catalog = M.model_catalog()
-        families = {**setup.FAMILIES, **setup.OWN_PATH_FAMILIES}
+        families = {**setup.FAMILIES, **setup.OWN_PATH_FAMILIES, **setup.QWEN4_FAMILIES}
         self.assertEqual(set(catalog), set(families))
         for family, fam in families.items():
             models = fam["models"] if family in setup.OWN_PATH_FAMILIES else setup.family_models(family)
@@ -949,6 +961,7 @@ class FullCatalog(unittest.TestCase):
                                      [setup.model_file(fam, model, i) for i in range(1, setup.model_shards(fam, model)+1)])
         self.assertEqual(catalog["qwen36-strata"]["metal_engine"], "strata-q36")
         self.assertEqual(catalog["qwen36"]["metal_engine"], "strata-poly")
+        self.assertEqual(catalog["qwen4"]["metal_engine"], "strata-poly")
 
     def test_native_families_keep_assets_and_saved_identity(self):
         import json

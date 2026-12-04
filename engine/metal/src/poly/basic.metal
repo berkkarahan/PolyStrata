@@ -61,6 +61,72 @@ kernel void poly_gemv(constant BasicArgs& a [[buffer(0)]], uint2 group [[threadg
     }
 }
 
+kernel void poly_gemv_v4_1(constant BasicArgs& a [[buffer(0)]], uint o [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float partial[4];
+    const uint warp = tid >> 5u, lane = tid & 31u;
+    const int n4 = a.n >> 2;
+    device const float4* x4 = reinterpret_cast<device const float4*>(a.p[1]);
+    float acc = 0.0f;
+    if (a.kind) {
+        device const ushort4* w4 = reinterpret_cast<device const ushort4*>(a.p[0]) + ulong(o) * ulong(n4);
+        for (int i = int(tid); i < n4; i += 128) {
+            const ushort4 u = w4[i];
+            const float4 wf = float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                                     as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
+            acc += dot(wf, x4[i]);
+        }
+    } else {
+        device const float4* w4 = reinterpret_cast<device const float4*>(a.p[0]) + ulong(o) * ulong(n4);
+        for (int i = int(tid); i < n4; i += 128) acc += dot(w4[i], x4[i]);
+    }
+    const float ws = simd_sum(acc);
+    if (lane == 0u) partial[warp] = ws;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) a.p[2][o] = partial[0] + partial[1] + partial[2] + partial[3];
+}
+
+kernel void poly_gemv_v4_r8(constant BasicArgs& a [[buffer(0)]], uint o [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float partial[8][4];
+    const uint warp = tid >> 5u, lane = tid & 31u;
+    const int n4 = a.n >> 2;
+    const int ntok = int(a.count);
+    device const float4* x4 = reinterpret_cast<device const float4*>(a.p[1]);
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (a.kind) {
+        device const ushort4* w4 = reinterpret_cast<device const ushort4*>(a.p[0]) + ulong(o) * ulong(n4);
+        for (int i = int(tid); i < n4; i += 128) {
+            const ushort4 u = w4[i];
+            const float4 wf = float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                                     as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
+            for (int t = 0; t < 8; ++t) {
+                if (t >= ntok) break;
+                acc[t] += dot(wf, x4[ulong(t) * ulong(n4) + uint(i)]);
+            }
+        }
+    } else {
+        device const float4* w4 = reinterpret_cast<device const float4*>(a.p[0]) + ulong(o) * ulong(n4);
+        for (int i = int(tid); i < n4; i += 128) {
+            const float4 wf = w4[i];
+            for (int t = 0; t < 8; ++t) {
+                if (t >= ntok) break;
+                acc[t] += dot(wf, x4[ulong(t) * ulong(n4) + uint(i)]);
+            }
+        }
+    }
+    for (int t = 0; t < 8; ++t) {
+        if (t >= ntok) break;
+        const float ws = simd_sum(acc[t]);
+        if (lane == 0u) partial[t][warp] = ws;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < uint(ntok)) {
+        a.p[2][ulong(tid) * ulong(a.rows) + o] =
+            partial[tid][0] + partial[tid][1] + partial[tid][2] + partial[tid][3];
+    }
+}
+
 kernel void poly_elementwise(constant BasicArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i >= a.count) return;
     if (a.kind == 0) a.p[1][i] = as_type<float>(uint(reinterpret_cast<device ushort*>(a.p[0])[i]) << 16);
@@ -70,11 +136,14 @@ kernel void poly_elementwise(constant BasicArgs& a [[buffer(0)]], uint i [[threa
     // gate was large (14 of the 63 rows of Gemma 4's first layer in a prompt batch), where CUDA's tanhf gives 1
     else if (a.kind == 3) a.p[0][i] = a.scale * precise::tanh(a.p[0][i] / a.scale);
     else if (a.kind == 4) a.p[1][i] += a.p[0][i % a.n];
-    else if (a.kind == 5 || a.kind == 6) {
+    else if (a.kind == 5 || a.kind == 6 || a.kind == 15 || a.kind == 16) {
         ulong at = a.p[1] ? i : (i / a.n) * 2 * a.n + i % a.n;
         float g = a.p[0][at], u = a.p[1] ? a.p[1][i] : a.p[0][at+a.n];
-        if (a.kind == 5) { g=min(g,a.scale); u=clamp(u,-a.scale,a.scale); a.p[2][i]=g/(1.0f+exp(-g))*u; }
-        else a.p[2][i]=0.5f*g*(1.0f+precise::tanh(0.7978845608028654f*g*(1.0f+0.044715f*g*g)))*u;
+        float res;
+        if (a.kind == 5 || a.kind == 15) { g=min(g,a.scale); u=clamp(u,-a.scale,a.scale); res=g/(1.0f+exp(-g))*u; }
+        else res=0.5f*g*(1.0f+precise::tanh(0.7978845608028654f*g*(1.0f+0.044715f*g*g)))*u;
+        if (a.kind >= 15) reinterpret_cast<device half*>(a.p[2])[i] = half(res);
+        else a.p[2][i] = res;
     } else if (a.kind == 7) {
         ulong row=i/a.n, col=i%a.n; float sum=0;
         for (int k=0;k<a.stride;++k) sum += a.p[1][row*a.stride+k]*a.p[0][(row*a.stride+k)*a.n+col];
@@ -263,7 +332,9 @@ kernel void poly_expert_rows(constant ExpertArgs& a [[buffer(0)]], uint i [[thre
     const float sg = a.gate ? a.gate[e] : 1.0f, su = a.up ? a.up[e] : 1.0f;
     device const float* x = a.gu + ulong(row) * 2 * a.n;
     if (!a.kind) { a.out[i] = x[col] * (col < uint(a.n) ? sg : su); return; }
-    float g = x[col] * sg, u = x[a.n + col] * su;
-    if (a.kind == 5) { g = min(g, a.limit); u = clamp(u, -a.limit, a.limit); a.out[i] = g / (1.0f + exp(-g)) * u; }
-    else a.out[i] = 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * g * (1.0f + 0.044715f * g * g))) * u;
+    float g = x[col] * sg, u = x[a.n + col] * su, res;
+    if (a.kind == 5 || a.kind == 15) { g = min(g, a.limit); u = clamp(u, -a.limit, a.limit); res = g / (1.0f + exp(-g)) * u; }
+    else res = 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * g * (1.0f + 0.044715f * g * g))) * u;
+    if (a.kind >= 15) reinterpret_cast<device half*>(a.out)[i] = half(res);
+    else a.out[i] = res;
 }

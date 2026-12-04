@@ -35,6 +35,7 @@ MAX_CONFIG_BYTES = 1024 * 1024
 
 # what an architecture is run by, and what the registry calls it
 BACKENDS = {
+    "qwen4exp": "qwen4exp",
     "glm5-next": "glm5-next", "glm5next": "glm5-next",
     "qwen35moe": "qwen35moe",
     "clover_moe": "clover_moe",
@@ -154,7 +155,7 @@ def describe(config: Path) -> dict | None:
         return None
     args = list(args_val)
     cwd = Path(cwd_val or ROOT)
-    model = _arg(args, "--model")
+    model = _arg(args, "--model") or _arg(args, "--native")
     path = (cwd / model) if model and not Path(model).is_absolute() else Path(model) if model else None
     exe = Path(exe_val) if Path(exe_val).is_absolute() else cwd / exe_val
     ctx = _arg(args, "--max-context") or _arg(args, "--ctx")

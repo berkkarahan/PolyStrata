@@ -327,7 +327,7 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
                "experimental_speed_projection")
 
 
-def load_shared_settings(path, warn=print, hy4: bool = False, inkling: bool = False) -> dict:
+def load_shared_settings(path, warn=print, hy4: bool = False, inkling: bool = False, qwen4: bool = False) -> dict:
     """The settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -352,13 +352,13 @@ def load_shared_settings(path, warn=print, hy4: bool = False, inkling: bool = Fa
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4, inkling=inkling))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, inkling=inkling, qwen4=qwen4))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False, qwen4: bool = False) -> dict:
     """The settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -374,9 +374,12 @@ def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False) -> dict:
                 if number:
                     if not (value == value and 0 <= value <= 0.99):
                         raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
-                elif value not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                elif value not in ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max"):
                     raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
-            elif value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()):    # Hy4's template also has max
+            elif qwen4:
+                if value not in ("none", "off", "low", "medium", "high", "xhigh"):
+                    raise ValueError("reasoning_effort: off, none, low, high or xhigh")
+            elif value not in ("none", "off", "low", "medium", "high") + (("max",) if hy4 else ()):    # Hy4's template also has max
                 raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
                                  else "reasoning_effort: none, low, medium or high")
         elif key == "temperature":
