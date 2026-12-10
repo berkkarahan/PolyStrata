@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Version 0.2.20, engine 0.1.66. PolyStrata runs large mixture-of-experts models on a normal PC: one NVIDIA or AMD
+Version 0.2.20, engine 0.1.78. PolyStrata runs large mixture-of-experts models on a normal PC: one NVIDIA or AMD
 graphics card plus system RAM, on Windows or Linux, and on Apple Silicon Macs. Read
 **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and source-backed claims.
 Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
@@ -60,6 +60,10 @@ backend compatible.
 - Tests: the Terminal and Control tests are in `terminal/tests/terminal` (`python -m pytest terminal/tests/terminal`).
   Setup's own tests run without a GPU or downloads:
   `python terminal/tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
+- **Before a merge run the whole check, not the folder you changed:** `python tools/check` (the steps GitHub's "Checks"
+  workflow runs; `--list` names them, `--only STEP` runs one). It covers `terminal/tests` (py-tests), `terminal/serve`
+  (py-serve), `terminal/tools` and `tools` (py-tools), the config snapshot, the docs checks and the CPU CMake preset. A
+  change to a switch or a default moves tests in all of those folders.
 - Keep the docs' style: plain words, short sentences, written for non-technical users first. Give measured numbers
   with what they were measured on. Make no claim without a measurement.
 

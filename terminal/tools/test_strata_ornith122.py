@@ -21,9 +21,22 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "serve"))
 
-# Ensure .venv site-packages is discoverable if running under system python
-VENV_SITE = ROOT / ".venv" / "Lib" / "site-packages"
-if VENV_SITE.exists() and str(VENV_SITE) not in sys.path:
+# Ensure .venv site-packages is discoverable if running under system python, but only when that venv was built by
+# this Python's major.minor: a stale venv's compiled modules (regex, numpy) cannot load here and would be found first.
+VENV = ROOT / ".venv"
+VENV_SITE = VENV / "Lib" / "site-packages"
+
+
+def _venv_matches() -> bool:
+    try:
+        text = (VENV / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    m = re.search(r"^version\s*=\s*(\d+)\.(\d+)", text, re.M)
+    return bool(m) and (int(m.group(1)), int(m.group(2))) == sys.version_info[:2]
+
+
+if VENV_SITE.exists() and _venv_matches() and str(VENV_SITE) not in sys.path:
     sys.path.insert(0, str(VENV_SITE))
 
 import setup  # noqa: E402

@@ -33,6 +33,9 @@ def scripts():
             yield p
 
 
+INDEX_NOTICES = {"intel-oneapi.txt", "microsoft-vc-runtime.txt", "strata-static-components.txt"}   # upstream's one-file, several-library licence indices
+
+
 class BundledSystemLibraries(unittest.TestCase):
     def test_the_built_in_list_has_its_notices(self):
         self.assertTrue(collect_libs.BUNDLE_FROM_SYSTEM)
@@ -59,9 +62,13 @@ class BundledSystemLibraries(unittest.TestCase):
 
     def test_the_notices_are_text_that_names_their_library(self):
         for n in sorted(NOTICES.glob("*.txt")):
+            if n.name in INDEX_NOTICES:
+                continue
             with self.subTest(notice=n.name):
                 text = n.read_text(encoding="utf-8")
-                self.assertTrue(text.startswith(n.stem + ".so"), n.name)
+                # the fork's notices start with "<name>.so"; the upstream ones merged later name every library in
+                # their first lines ("libcudart.so.* / cudart64_*.dll, ...").  Either way a library must be named.
+                self.assertTrue(text.startswith(n.stem + ".so") or re.search(r"\.so|\.dll|\.dylib", text), n.name)
                 self.assertIn("License", text)
 
 

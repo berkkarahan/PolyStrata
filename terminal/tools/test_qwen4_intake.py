@@ -189,7 +189,7 @@ class RealSets(unittest.TestCase):
         self.assertIn("deepseek41", text)
         self.assertIn("strata-dsv41", text)
         self.assertNotIn("joyai-llm", text)        # PolyStrata's tokenizer splits it (DeepSeek V4 Flash on strata-poly): not a blocker here
-        self.assertNotIn("MXFP4", text)            # PolyStrata's native_mmvq has an MXFP4 kernel (strata-poly's models): not a blocker here
+        self.assertIn("MXFP4", text)            # the merged Strata engine's CUDA mmvq list has no MXFP4 kernel: a blocker for this engine family
         self.assertEqual(v["backends"], [])
         self.assertEqual(len(r["files"]), 9)
 

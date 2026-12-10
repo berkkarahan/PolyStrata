@@ -8,7 +8,7 @@ Those packages are the Strata project's engine for its own desktop app and Termi
 - **Supported**: what these docs commit to. *untested* means a package exists and nothing is claimed.
 - **Measured**: where numbers for that combination are published. Empty means none are published; it does not mean the combination fails.
 
-App and Terminal 0.2.20, Control and engines 0.1.66; these packages stay at 0.1.59: DeepSeek engines linux-x86_64-cuda-cuda13, linux-x86_64-hip-rx9070, macos-arm64-metal, windows-x86_64-cuda-cuda13, windows-x86_64-hip-rdna3. App, Control and engine versions differ on purpose.
+App and Terminal 0.2.20, Control and engines 0.1.78; these packages stay at 0.1.59: DeepSeek engines linux-x86_64-cuda-cuda13, linux-x86_64-hip-rx9070, macos-arm64-metal, windows-x86_64-cuda-cuda13, windows-x86_64-hip-rdna3; these packages stay at 0.1.66: Control linux-aarch64, linux-x86_64, macos-arm64, windows-x86_64; engines linux-aarch64-cuda-cuda13, linux-x86_64-cuda-cuda12, linux-x86_64-cuda-cuda13, linux-x86_64-hip-halo, linux-x86_64-hip-rx6000, linux-x86_64-hip-rx7900, linux-x86_64-hip-rx9070, linux-x86_64-sycl, macos-arm64-metal, windows-x86_64-cuda-cuda12, windows-x86_64-cuda-cuda13, windows-x86_64-hip-rdna2, windows-x86_64-hip-rdna3, windows-x86_64-hip-rx9070. App, Control and engine versions differ on purpose.
 
 ## At a glance
 

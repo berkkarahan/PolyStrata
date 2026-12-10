@@ -4,8 +4,8 @@
  "published": "2026-11-22",
  "product_version": "0.2.20",
  "terminal_version": "0.2.20",
- "control_version": "0.1.66",
- "engine_version": "0.1.66",
+ "control_version": "0.1.78",
+ "engine_version": "0.1.78",
  "assets": [
   "SHA256SUMS.txt",
   "Strata-0.2.20-linux-x86_64.AppImage",

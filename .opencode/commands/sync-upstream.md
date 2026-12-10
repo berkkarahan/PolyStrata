@@ -1,5 +1,5 @@
 ---
-description: Check the parent fork (simplexai-labs/PolyStrata) and the original Strata engine (Niko1221/Strata) for new work, plan the pull, and ask for approval before executing it
+description: Check the parent fork (simplexai-labs/PolyStrata) and the original PolyStrata engine (Niko1221/Strata) for new work, plan the pull, and ask for approval before executing it
 ---
 
 # Sync upstream
@@ -46,7 +46,7 @@ git fetch https://github.com/Niko1221/Strata.git main:refs/remotes/strata/main
 
 If either fetch fails (auth, network, non-fast-forward), report the exact error and stop. Do not force a fetch.
 
-Optionally list Strata releases for the report:
+Optionally list PolyStrata releases for the report:
 
 ```
 gh api "repos/Niko1221/Strata/releases?per_page=30" --jq '.[].tag_name'
@@ -66,11 +66,11 @@ git log --oneline upstream/main..HEAD
 
 The first command prints `ahead<TAB>behind`: ahead = commits only here, behind = commits only in the parent.
 
-### Strata
+### PolyStrata
 
-The newest Strata work already in this fork is the **merge base**, not the last merge subject. This fork has merged
-Strata under several titles (`Merge Strata vX.Y.Z`, `Merge the Strata project's vX.Y.Z without its Inkling engine`,
-`Merge upstream Strata main ...`), so a subject search gets the wrong baseline:
+The newest PolyStrata work already in this fork is the **merge base**, not the last merge subject. This fork has merged
+PolyStrata under several titles (`Merge PolyStrata vX.Y.Z`, `Merge the Strata project's vX.Y.Z without its Inkling engine`,
+`Merge upstream PolyStrata main ...`), so a subject search gets the wrong baseline:
 
 ```
 git merge-base HEAD strata/main
@@ -80,12 +80,12 @@ git log --oneline <merge-base>..strata/main
 ```
 
 `<merge-base>` is the SHA printed by the first line; substitute it before running the rest. `git describe` names the
-Strata release the fork already carries.
+PolyStrata release the fork already carries.
 
-For context, list the Strata merge history:
+For context, list the PolyStrata merge history:
 
 ```
-git log --merges --grep="Strata" --format="%h %s"
+git log --merges --grep="PolyStrata" --format="%h %s"
 ```
 
 Some merges exclude upstream parts on purpose. Check with:
@@ -103,8 +103,8 @@ git merge-base upstream/main strata/main
 git describe --tags --abbrev=0 <parent-merge-base>
 ```
 
-When the parent's merge base is the same as or newer than the Strata release this repo would take, the Strata work
-arrives with the parent merge and no direct Strata merge is needed.
+When the parent's merge base is the same as or newer than the PolyStrata release this repo would take, the PolyStrata work
+arrives with the parent merge and no direct PolyStrata merge is needed.
 
 ## 4. Report
 
@@ -113,8 +113,8 @@ Give a short report before anything else:
 | Check | Result |
 | --- | --- |
 | Parent fork | behind N commits / up to date (parent `main` at `<sha>`) |
-| Strata | last merge vX.Y.Z; N commits / M releases after it (tip `vA.B.C`) |
-| Parent's Strata | already at vX.Y.Z / older |
+| PolyStrata | last merge vX.Y.Z; N commits / M releases after it (tip `vA.B.C`) |
+| Parent's PolyStrata | already at vX.Y.Z / older |
 | Local | branch, N unpushed commits, working tree clean or dirty |
 | `upstream` URL | correct / stale, needs fixing |
 
@@ -130,13 +130,13 @@ Keep local unpushed commits — the plan never rewrites them. Include only the s
    commit them or `git stash push -u -m "before upstream sync"`, and the choice stays with the user.
 3. **Merge the parent** (the repository's own convention is a merge commit):
    `git merge upstream/main`
-4. **Merge Strata directly** only when the parent does not already carry the release, using the merge base from step 3
+4. **Merge PolyStrata directly** only when the parent does not already carry the release, using the merge base from step 3
    as the baseline. Follow the fork's existing titles, for example
    `git merge --no-ff -m "Merge the Strata project's vX.Y.Z without its Inkling engine" strata/main`, and keep the
    exclusions earlier merges made. When the parent already carries the same or a newer release, recommend
    `git merge upstream/main` alone and offer the direct merge as a user-approved alternative. For a large gap, do the
    merge on a dedicated `sync/strata-vX.Y.Z` branch and merge it back only after the tests pass.
-5. **Apply the merge policy** from `AGENTS.md` when Strata text came in:
+5. **Apply the merge policy** from `AGENTS.md` when PolyStrata text came in:
    - delete `app/` and the web page's Chat again: `chats-ui.js`, `chatstore.js`, `history.js`, `preview.js`, `math.js`,
      `math-adapter.js`, `ime.js`, `web/vendor/`;
    - run `python terminal/tools/polystrata_names.py`;
@@ -157,7 +157,7 @@ step in the plan. Offer at least:
 
 - approve the whole plan;
 - approve the parent merge only;
-- approve the Strata merge only;
+- approve the PolyStrata merge only;
 - report only (cancel).
 
 Execute only the approved steps, in order. Stop at the first failure or conflict and report it. Never push without a

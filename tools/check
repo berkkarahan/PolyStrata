@@ -335,7 +335,7 @@ def step_pytest(name, targets, extra=(), cwd=None, dist="loadfile"):
             workers = min(workers, len(paths))
         xdist = ["-n", str(workers), "--dist", dist] if workers > 1 and have_module("xdist") else []
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
-               "--junitxml=" + junit, "--maxfail=1000000", *xdist, *extra, *paths]
+               "--junitxml=" + junit, "--maxfail=1000000", "--durations=25", "--durations-min=2", *xdist, *extra, *paths]
         rc, secs = run_cmd(cmd, cwd or ROOT, env, ctx.timeout(name), log)
         r.seconds = secs
         ok = parse_junit(junit, r)
@@ -368,7 +368,8 @@ def step_docs(ctx):
     r.log = log
     for label, script, args in (("links", "check_links.py", ()), ("release manifest", "release_manifest.py", ("--check",)),
                                 ("capability table", "capability_table.py", ("--check",)), ("bench results index", "bench_results_index.py", ("--check",)), ("settings register", "settings_register.py", ("--check",)),
-                                ("vendored ggml and gguf-py (engine/third_party/strata-ggml, strata-gguf-py)", "check_vendored.py", ())):
+                                ("vendored ggml and gguf-py (engine/third_party/strata-ggml, strata-gguf-py)", "check_vendored.py", ()),
+                                ("no new ggml / llama.cpp provenance without an allowlist entry (tools/no_ggml_allowlist.txt)", "check_no_ggml.py", ("--sources",))):
         path = os.path.join(ROOT, "tools", script)
         if not os.path.exists(path):
             r.skipped += 1
@@ -389,7 +390,29 @@ def step_docs(ctx):
     return r
 
 
+def step_app_gate(ctx):
+    """The app-mode install gate (tools/release/app_mode_install_gate.py): setup.py in the desktop app's install mode, every family and machine profile; pytest is needed for its install-tests stage."""
+    r = Result("app-gate")
+    script = os.path.join(ROOT, "tools", "release", "app_mode_install_gate.py")
+    if not os.path.exists(script):
+        r.reason = "tools/release/app_mode_install_gate.py is not in this checkout"
+        return r
+    if not have_module("pytest"):
+        r.reason = "pytest is not installed (the gate's install-tests stage needs it)"
+        return r
+    log = ctx.scratch.path("app-gate.log")
+    r.log = log
+    rc, secs = run_cmd([sys.executable, script, "--json", ctx.scratch.path("app-gate.json")], ROOT, ctx.scratch.env(), ctx.timeout("app-gate"), log)
+    r.seconds = secs
+    text = open(log, "rb").read().decode("utf-8", "replace")
+    r.passed = len(re.findall(r"^ok   ", text, re.M))
+    r.failed = len(re.findall(r"^FAIL ", text, re.M))
+    r.failures = [l.strip()[:200] for l in text.splitlines() if l.startswith("FAIL ")][:50]
+    return finish(r, rc, rc is None, log)
+
+
 STEP_FUNCS = {
+    "app-gate": step_app_gate,
     "cmake-cpu": step_cmake,
     "py-tests": step_pytest("py-tests", ["terminal/tests"], ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot")], cwd=TERMINAL),
     "py-serve": step_pytest("py-serve", ["terminal/serve"], cwd=TERMINAL),
