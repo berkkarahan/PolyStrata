@@ -10,6 +10,7 @@ If [just](https://just.systems) is installed, the repository's `justfile` gives 
 just setup                               # run interactive setup (or pass flags, e.g. just setup --family qwen --model IQ3_S)
 just run                                 # start the default installed model (or run setup if none is installed)
 just run <model>                         # start a configured model server via polystrata.py
+just stop                                # stop the running engine and server
 just models                              # list installed models and which one is loaded
 just launch                              # open the Strata Terminal guided launcher TUI
 just update                              # pull the latest code and update the engine and settings

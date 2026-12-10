@@ -41,6 +41,10 @@ backend compatible.
   packages and the update feed: [packaging/README.md](tools/packaging/README.md) and [packaging/UPDATES.md](tools/packaging/UPDATES.md).
 - AMD (HIP) build and validation: [docs/AMD_HIP.md](docs/AMD_HIP.md); multi-GPU: [docs/MULTI_GPU.md](docs/MULTI_GPU.md);
   Mac (Metal): [docs/MAC.md](docs/MAC.md).
+- New work arrives two ways: `simplexai-labs/PolyStrata` is this fork's direct parent (remote `upstream`), and
+  `Niko1221/Strata` is the original project. The procedure in `.opencode/commands/sync-upstream.md` checks both, plans
+  the pull and asks before executing it; OpenCode offers it as `/sync-upstream` and other tools can follow the file
+  directly.
 - Text taken from the Strata project names that project. After merging from it,
   `python terminal/tools/polystrata_names.py` writes PolyStrata again; its first lines say what it leaves alone.
 - Every merge from the Strata project drops its desktop app (`app/`) and the web page's Chat (`chats-ui.js`, `chatstore.js`,

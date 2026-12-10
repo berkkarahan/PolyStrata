@@ -43,6 +43,27 @@ run model="" *args:
     fi; \
     echo "No Python environment found. Run 'just setup' first." >&2; exit 1
 
+# Stop the running PolyStrata engine and server
+[windows]
+stop *args:
+    @$py = if (Test-Path 'terminal\python\python.exe') { 'terminal\python\python.exe' } elseif (Test-Path 'terminal\.venv\Scripts\python.exe') { 'terminal\.venv\Scripts\python.exe' }; \
+    if ($py) { & $py terminal\polystrata.py stop {{args}}; exit $LASTEXITCODE }; \
+    $uv = if ($env:STRATA_NO_UV -ne '1') { if (Get-Command uv -ErrorAction SilentlyContinue) { 'uv' } elseif (Test-Path 'terminal\.uv\uv.exe') { 'terminal\.uv\uv.exe' } }; \
+    if ($uv) { & $uv run --project terminal python terminal\polystrata.py stop {{args}}; exit $LASTEXITCODE }; \
+    Write-Error "No Python environment found. Run 'just setup' first."; exit 1
+
+# Stop the running PolyStrata engine and server
+[unix]
+[positional-arguments]
+stop *args:
+    @if [ -x terminal/python/bin/python3 ]; then exec terminal/python/bin/python3 terminal/polystrata.py stop "$@"; fi; \
+    if [ -x terminal/.venv/bin/python ]; then exec terminal/.venv/bin/python terminal/polystrata.py stop "$@"; fi; \
+    if [ "${STRATA_NO_UV:-}" != "1" ]; then \
+      if command -v uv >/dev/null 2>&1; then exec uv run --project terminal python terminal/polystrata.py stop "$@"; fi; \
+      if [ -x terminal/.uv/uv ]; then exec terminal/.uv/uv run --project terminal python terminal/polystrata.py stop "$@"; fi; \
+    fi; \
+    echo "No Python environment found. Run 'just setup' first." >&2; exit 1
+
 # List installed models and which one is currently in memory
 [windows]
 models *args:
