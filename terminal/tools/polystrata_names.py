@@ -25,6 +25,7 @@ SKIP = ("engine/src/", "engine/include/", "engine/tests/", "engine/cmake/", "eng
         "terminal/strata_cli/", "terminal/strata_control/", "terminal/tests/", "terminal/tools/gen_quant_header.py",
         "tools/packaging/", "tools/research/", "tools/nix/", "tools/layout/", "tools/check/",
         "tools/squant/",                                # the Strata project's .strata quantizer ("Strata Quant"), as taken
+        ".opencode/",                                   # the agents' procedures name the Strata project on purpose
         "docs/paper/", "docs/bench-results/", "docs/history/", "docs/release-notes-", "docs/COMMUNITY_BENCHMARKS.md",
         "docs/FAQ.md",
         "terminal/serve/web/components.css")    # the Strata project's UI kit, copied byte for byte
