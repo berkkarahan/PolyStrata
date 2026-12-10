@@ -1,9 +1,10 @@
 // src/poly/basinkv.cpp - host-side configuration, partitioning, footprint estimation,
-// WHT sign generation, and Metal/CPU stub lifecycle for BasinKV.
+// WHT sign generation, and CPU-only stub lifecycle for BasinKV.
 #include "basinkv.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace strata::poly {
@@ -20,6 +21,51 @@ uint64_t splitmix64_next(uint64_t& state) noexcept {
     return z ^ (z >> 31);
 }
 
+// Pure standard C++ IEEE-754 binary16 -> binary32 conversion (normal, subnormal, zero, Inf, NaN).
+float f16_bits_to_f32(uint16_t bits) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(bits & 0x8000u) << 16;
+    const uint32_t exp  = (bits >> 10) & 0x1Fu;
+    const uint32_t mant = bits & 0x03FFu;
+    uint32_t f32 = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            f32 = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFu;
+            const uint32_t f32_exp = static_cast<uint32_t>(e + 127);
+            f32 = sign | (f32_exp << 23) | (m << 13);
+        }
+    } else if (exp == 0x1Fu) {
+        f32 = sign | 0x7F800000u | (mant << 13);
+        if (mant != 0u) f32 |= 0x00400000u;
+    } else {
+        const uint32_t f32_exp = exp + (127u - 15u);
+        f32 = sign | (f32_exp << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f32, sizeof(float));
+    return out;
+}
+
+void fwht_inplace_f32(float* v, int32_t n) noexcept {
+    for (int32_t len = 1; len < n; len <<= 1) {
+        for (int32_t i = 0; i < n; i += (len << 1)) {
+            for (int32_t j = 0; j < len; ++j) {
+                const float a = v[i + j];
+                const float b = v[i + j + len];
+                v[i + j]       = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 bool basinkv_wht_dim_supported(int32_t head_dim) noexcept {
@@ -33,6 +79,69 @@ void basinkv_generate_wht_signs(int32_t head_dim, uint64_t seed, std::vector<flo
     for (int32_t d = 0; d < head_dim; ++d) {
         const uint64_t r = splitmix64_next(st);
         out[static_cast<size_t>(d)] = (r & 1ULL) ? -1.0f : 1.0f;
+    }
+}
+
+size_t basinkv_packed_row_bytes(int32_t n_head_kv, int32_t head_dim, BasinHostQuant host_quant) noexcept {
+    if (n_head_kv <= 0 || head_dim <= 0) return 0u;
+    const size_t hd = (host_quant == BasinHostQuant::kWhtInt4)
+        ? static_cast<size_t>(head_dim / 2)
+        : static_cast<size_t>(head_dim);
+    return 2u * static_cast<size_t>(n_head_kv) * (hd + sizeof(float));
+}
+
+void basinkv_quantize_vec_f16_int8(const uint16_t* src_f16, int32_t head_dim,
+                                   int8_t* dst_q, float* out_scale) noexcept {
+    if (!src_f16 || !dst_q || !out_scale || head_dim <= 0) return;
+    float mk = 0.0f;
+    for (int32_t d = 0; d < head_dim; ++d) {
+        const float a = std::fabs(f16_bits_to_f32(src_f16[d]));
+        if (a > mk) mk = a;
+    }
+    const float scale = std::fmax(mk / 127.0f, 1e-7f);
+    const float inv = 1.0f / scale;
+    *out_scale = scale;
+    for (int32_t d = 0; d < head_dim; ++d) {
+        const float x = f16_bits_to_f32(src_f16[d]);
+        const float q = std::fmin(std::fmax(std::rintf(x * inv), -127.0f), 127.0f);
+        dst_q[d] = static_cast<int8_t>(static_cast<int>(q));
+    }
+}
+
+void basinkv_quantize_vec_f16_wht4(const uint16_t* src_f16, const float* wht_signs, int32_t head_dim,
+                                   uint8_t* dst_packed, float* out_scale) noexcept {
+    if (!src_f16 || !wht_signs || !dst_packed || !out_scale || !basinkv_wht_dim_supported(head_dim)) return;
+    float v[512];
+    for (int32_t d = 0; d < head_dim; ++d) {
+        v[d] = f16_bits_to_f32(src_f16[d]) * wht_signs[d];
+    }
+    float inv_sqrt = 0.125f;
+    if (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512) {
+        fwht_inplace_f32(v, head_dim);
+        inv_sqrt = (head_dim == 512) ? 0.04419417382415922f :
+                   (head_dim == 256) ? 0.0625f :
+                   (head_dim == 128) ? 0.08838834764831845f :
+                                       0.125f;
+    } else {
+        // 64-element block-diagonal orthonormal FWHT for D in {192, 320}
+        for (int32_t off = 0; off < head_dim; off += 64) {
+            fwht_inplace_f32(v + off, 64);
+        }
+        inv_sqrt = 0.125f;
+    }
+    float lm = 0.0f;
+    for (int32_t d = 0; d < head_dim; ++d) {
+        v[d] *= inv_sqrt;
+        const float a = std::fabs(v[d]);
+        if (std::isnan(a) || a > lm) lm = a;
+    }
+    const float scale = std::fmax(lm / 7.0f, 1e-30f);
+    *out_scale = scale;
+    const int32_t half_d = head_dim / 2;
+    for (int32_t p = 0; p < half_d; ++p) {
+        const int q0 = static_cast<int>(std::fmin(std::fmax(std::rintf(v[2 * p] / scale), -7.0f), 7.0f));
+        const int q1 = static_cast<int>(std::fmin(std::fmax(std::rintf(v[2 * p + 1] / scale), -7.0f), 7.0f));
+        dst_packed[p] = static_cast<uint8_t>(((q0 + 8) & 0xF) | (((q1 + 8) & 0xF) << 4));
     }
 }
 
@@ -120,24 +229,28 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
     const size_t W  = static_cast<size_t>(cfg.resident_blocks());
     const size_t M  = static_cast<size_t>(cfg.max_blocks());
     const size_t C  = static_cast<size_t>(cfg.transfer_cap);
+    const size_t plan_cap = std::max<size_t>(C, static_cast<size_t>(kMaxTransferCap));
 
     // FP16 hot slab: K and V, [W * B, H_kv, D] per layer
     fp.gpu_hot_kv_bytes = L * 2u * W * B * Hk * D * sizeof(uint16_t);
 
-    // GPU block summary index
+    // GPU block summary index. Only layers at or above `summary_first_layer` keep one: trunk layers
+    // under --basinkv-qsa are scored with the model's own indexer and never read the summary.
+    const size_t Ls = static_cast<size_t>(std::max<int32_t>(0, L - std::min<int32_t>(L, cfg.summary_first_layer)));
     if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
-        fp.gpu_index_bytes = L * Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)) + D * sizeof(float);
+        fp.gpu_index_bytes = Ls * Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)) + D * sizeof(float);
     } else {
-        fp.gpu_index_bytes = L * Hk * M * (2u * D + 2u * sizeof(float)) + L * 2u * Hk * D * sizeof(float);
+        fp.gpu_index_bytes = Ls * Hk * M * (2u * D + 2u * sizeof(float)) + Ls * 2u * Hk * D * sizeof(float);
     }
 
-    // Metadata: page tables, LRS, transfer plans, q_staging, scores scratch
+    // Metadata: page tables, LRS, transfer plans, q_staging, optional per-layer external scores, scores scratch
     const size_t per_layer_meta =
-        Hk * W * (sizeof(int32_t) + sizeof(int64_t)) +      // gpu_to_cpu + last_selected_step
-        Hk * M * sizeof(int32_t) +                          // cpu_to_gpu
-        Hk * C * (2u * sizeof(int32_t) + sizeof(uint8_t)) + // src/dst/valid plan
-        Hq * D * sizeof(float) +                            // q_staging
-        64u;                                                // device scalars
+        Hk * W * (sizeof(int32_t) + sizeof(int64_t)) +             // gpu_to_cpu + last_selected_step
+        Hk * M * sizeof(int32_t) +                                 // cpu_to_gpu
+        Hk * plan_cap * (2u * sizeof(int32_t) + sizeof(uint8_t)) + // src/dst/valid plan (sized for cap_override <= 64)
+        Hq * D * sizeof(float) +                                   // q_staging
+        (cfg.external_scores ? Hk * M * sizeof(float) : 0u) +      // per-layer external score plane (--basinkv-qsa)
+        64u;                                                       // device scalars
     const size_t shared_meta = Hk * M * sizeof(float);      // shared scores scratch
     fp.gpu_meta_bytes  = L * per_layer_meta + shared_meta;
     fp.gpu_total_bytes = fp.gpu_hot_kv_bytes + fp.gpu_index_bytes + fp.gpu_meta_bytes;
@@ -149,7 +262,7 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
 }
 
 #if defined(STRATA_BASINKV_HOST_ONLY)
-// Host-only stub for CPU-only unit tests (Metal uses engine/metal/src/poly/unported.cpp;
+// Host-only stub for CPU-only unit tests (Metal links engine/metal/src/poly/basinkv.cpp;
 // CUDA and HIP link engine/src/poly/basinkv.cu).
 struct BasinKvPool::Impl {
     BasinKvConfig cfg;
@@ -161,7 +274,7 @@ BasinKvPool::BasinKvPool() : impl_(std::make_unique<Impl>()) {}
 BasinKvPool::~BasinKvPool() = default;
 
 void BasinKvPool::init(const BasinKvConfig&) {
-    throw std::runtime_error("BasinKV requires a CUDA or HIP build (not supported on Metal unified memory)");
+    throw std::runtime_error("BasinKV requires a CUDA, HIP, or Metal build");
 }
 void BasinKvPool::destroy() {}
 bool BasinKvPool::is_initialized() const noexcept { return false; }
@@ -175,6 +288,7 @@ void BasinKvPool::truncate_layer(int32_t, int32_t, void*) {}
 uint16_t* BasinKvPool::hot_k(int32_t) const noexcept { return nullptr; }
 uint16_t* BasinKvPool::hot_v(int32_t) const noexcept { return nullptr; }
 const long long* BasinKvPool::d_eff_pos(int32_t) const noexcept { return nullptr; }
+const int32_t* BasinKvPool::d_gpu_to_cpu(int32_t) const noexcept { return nullptr; }
 int64_t BasinKvPool::effective_pos(int64_t pos) const noexcept { return pos; }
 int32_t BasinKvPool::seq_len(int32_t) const noexcept { return 0; }
 int32_t BasinKvPool::resident_tokens() const noexcept { return 0; }
@@ -196,6 +310,13 @@ void BasinKvPool::append_decode_token_f32(int32_t, const float*, const float*, i
 void BasinKvPool::submit_lookahead_f32(int32_t, const float*, void*, int32_t) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+float* BasinKvPool::external_scores_buffer(int32_t) const noexcept { return nullptr; }
+void BasinKvPool::submit_select_from_scores(int32_t, const float*, void*, int32_t) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void basinkv_qsa_reduce_blocks(const float*, int32_t, float*, int32_t, int32_t, int32_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::append_decode_token_graph_f32(int32_t, const float*, const float*, const long long*, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
@@ -206,6 +327,21 @@ void BasinKvPool::export_rows_f16(int32_t, int32_t, int32_t, uint16_t*, uint16_t
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::import_rows_f16(int32_t, const uint16_t*, const uint16_t*, int32_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::pad_zeros_to(int32_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::copy_from(const BasinKvPool&, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+size_t BasinKvPool::packed_row_bytes() const noexcept {
+    return basinkv_packed_row_bytes(impl_->cfg.n_head_kv, impl_->cfg.head_dim, impl_->cfg.host_quant);
+}
+void BasinKvPool::export_rows_packed(int32_t, int32_t, int32_t, uint8_t*, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::import_rows_packed(int32_t, const uint8_t*, int32_t, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::score_layer_f32(int32_t, const float*, float*, void*) {

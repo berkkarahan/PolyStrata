@@ -105,6 +105,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     PP_CHUNK_MAX,
     PP_FLOOR_TOK_S,
     PP_SLACK,
+    PREFIX_AT_KEY,
     RATE_MIN_SPAN_S,
     RATE_WINDOW_S,
     REASONING_CLOSE,
@@ -180,6 +181,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     EngineSilent,
     EngineStarting,
     EngineStuck,
+    FATAL_GPU_ERR_SUBSTRINGS,
     FATAL_PREFIXES,
     GpuBusy,
     HIP_IGPU_ARCHS,
@@ -229,6 +231,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     hook_reason,
     hook_text,
     igpu_cards,
+    is_fatal_gpu_error_line,
     layer_split_of,
     layer_split_value,
     learned_profile_args,
@@ -984,6 +987,9 @@ class StrataEngine:
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
         self.terminal_batch_sample: dict | None = None
         self.terminal_stage_sample: dict | None = None
+        self.trace_events: collections.deque = collections.deque(maxlen=4096)
+        self._trace_lock = threading.Lock()
+        self.binary_trace_events = "--trace-events" in args
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
@@ -1223,6 +1229,7 @@ class StrataEngine:
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
+        terminated_by_pump = False
         for line in proc.stdout:
             if self.proc is proc:
                 self._last_output_at = time.monotonic()
@@ -1240,11 +1247,22 @@ class StrataEngine:
                 if self.proc is proc:
                     self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
                     self.ended = True
+                terminated_by_pump = True
                 try:
                     proc.terminate()
                 except OSError:
                     pass
                 break                           # publish EOF, never the trailing DONE
+            if is_fatal_gpu_error_line(line):
+                if self.proc is proc:
+                    self.last_err = "fatal GPU error: " + line[4:].strip()
+                    self.ended = True
+                terminated_by_pump = True
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                break
             if line.startswith("BSTAT"):
                 sample = parse_batch_window_sample(line)
                 if sample is not None and self.proc is proc:
@@ -1254,6 +1272,15 @@ class StrataEngine:
                 sample = parse_stage_in_flight_sample(line)
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                continue
+            if line.startswith("TTRACE "):
+                try:
+                    ev = json.loads(line[7:])
+                    if isinstance(ev, dict) and self.proc is proc:
+                        with self._trace_lock:
+                            self.trace_events.append(ev)
+                except (ValueError, TypeError):
+                    pass
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -1277,11 +1304,30 @@ class StrataEngine:
             rc = proc.poll() if hasattr(proc, "poll") else getattr(proc, "returncode", None)
             if rc is not None:
                 self._last_exit_code = rc
-            if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
+            if line and line.startswith("ERR") and not (self.last_err or "").startswith("fatal GPU error"):         # #997 #890: why it exited, though no request may read it
                 self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
         lines.put(None)
         for q in slot_q:
             q.put(None)
+        if terminated_by_pump and hasattr(proc, "wait"):
+            rc = None
+            try:
+                rc = proc.wait(timeout=ENGINE_TERM_WAIT_S)
+                if rc is None:
+                    rc = getattr(proc, "returncode", None)
+            except subprocess.TimeoutExpired:
+                if hasattr(proc, "kill"):
+                    try:
+                        proc.kill()
+                        rc = proc.wait(timeout=ENGINE_KILL_WAIT_S)
+                        if rc is None:
+                            rc = getattr(proc, "returncode", None)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            except OSError:
+                pass
+            if rc is not None and self.proc is proc:
+                self._last_exit_code = rc
         if unasked:
             self._note_unasked_exit(proc, log)
 
@@ -1535,6 +1581,7 @@ class StrataEngine:
                 raise EngineDied("the engine ended")
             line = line.strip()
             if line.startswith("ERR"):
+                self._raise_if_fatal_gpu(line)
                 raise ValueError(line[4:].strip() or "the engine refused the VRAM command")
             if line.startswith("VRAM "):
                 out = {}
@@ -1678,6 +1725,20 @@ class StrataEngine:
         at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
         return f" turn_at={at}" if at is not None else ""
 
+    def prefix_key(self, sampling, ids=None) -> str:
+        """`prefix_at=POS`: where the prompt's static system/tools prefix ends.  Emitted only when the engine
+        advertised `prefix_at=1` and `shared_prefix_mib > 0` in INFO, and never to Hy4."""
+        info = getattr(self, "info", None)
+        if (getattr(self, "hy4_engine", False) or not isinstance(info, dict)
+                or info.get("prefix_at") != 1 or int(info.get("shared_prefix_mib") or 0) <= 0):
+            return ""
+        at = (sampling or {}).get(PREFIX_AT_KEY)
+        if not isinstance(at, int) or isinstance(at, bool) or at < 1:
+            return ""
+        if ids is not None and at >= len(ids) - 1:
+            return ""
+        return f" prefix_at={at}"
+
     def _send(self, text: str, proc0=None):
         btrace("send>", text[:60])
         wlock = getattr(self, "wlock", None)
@@ -1728,7 +1789,9 @@ class StrataEngine:
                         raise EngineClosing("this instance is draining; retry against the next instance") from None
                     raise self._engine_died(proc0) from None
             return
-        raw = payload_bytes if payload_bytes is not None else self._encode_bin_tokens(prompt)
+        expected_bytes = len(prompt) * 4
+        raw = (payload_bytes if (payload_bytes is not None and len(payload_bytes) == expected_bytes)
+               else self._encode_bin_tokens(prompt))
         head = f"{header} bin={len(prompt)}\n".encode("ascii")
         btrace("send>", f"{header} bin={len(prompt)}")
         wlock = getattr(self, "wlock", None)
@@ -2349,10 +2412,14 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-        keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}, hy4=getattr(self, "hy4_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+        keys0 = self.sampling_keys(
+            {k: v for k, v in (sampling or {}).items() if k not in (HOLD_KEY, PREFIX_AT_KEY)},
+            hy4=getattr(self, "hy4_engine", False),
+        )   # (the hold's key goes on per leg: leg_keys below)
         # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
         # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
         keys0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
+        keys0 += "" if embeddings else self.prefix_key(sampling, ids)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -2478,7 +2545,12 @@ class StrataEngine:
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                         if bin_ok:
-                            prompt_bytes = (prompt_bytes + self._encode_bin_tokens(out)) if (prompt_bytes is not None and out) else self._encode_bin_tokens(prompt)
+                            have = (len(prompt_bytes) // 4) if (prompt_bytes is not None and len(prompt_bytes) % 4 == 0) else -1
+                            if 0 <= have <= len(prompt):
+                                if have < len(prompt):
+                                    prompt_bytes = prompt_bytes + self._encode_bin_tokens(prompt[have:])
+                            else:
+                                prompt_bytes = self._encode_bin_tokens(prompt)
                             cancel._strata_prompt_bytes = prompt_bytes
                 while True:
                     if slot is None:
@@ -2963,7 +3035,9 @@ class StrataEngine:
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         hy4 = getattr(self, 'hy4_engine', False)
-        keys = self.sampling_keys(sampling or {}, hy4=hy4) + ("" if hy4 else self.turn_key(ids))
+        keys = (self.sampling_keys(sampling or {}, hy4=hy4)
+                + ("" if hy4 else self.turn_key(ids))
+                + ("" if embeddings else self.prefix_key(sampling, ids)))
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -3346,6 +3420,8 @@ class StrataEngine:
                 continue
             if head == "FATAL":
                 raise EngineDied(line[6:].strip() or "the engine ended during a session restore")
+            if head == "ERR":
+                self._raise_if_fatal_gpu(line.strip())
             if head == "SERR":
                 parts = line.rstrip("\r\n").split(" ", 3)
                 if len(parts) != 4 or parts[1] not in SessionRefused.STATUS or parts[2] not in ("0", "1"):
@@ -3379,18 +3455,28 @@ class StrataEngine:
             return
         try:
             if self.proc.poll() is None:
-                try:
-                    # STOP first: a request still running ends at its next step instead of being waited for (the
-                    # engine reads stdin on its own thread; QUIT behind a long answer would sit in its queue).
-                    # #6055: marked first, so that request fails (EngineClosing) instead of ending as a reply
+                if getattr(self, "ended", False) and not getattr(self, "unloaded", False):
                     self.closing = True
-                    self.proc.stdin.write("STOP\nQUIT\n")
-                    self.proc.stdin.flush()
-                    self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
-                    self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
-                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    if getattr(self.proc, "stdin", None) is not None:
+                        try:
+                            self.proc.stdin.close()
+                        except (OSError, ValueError):
+                            pass
                     self.proc.terminate()
                     self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
+                else:
+                    try:
+                        # STOP first: a request still running ends at its next step instead of being waited for (the
+                        # engine reads stdin on its own thread; QUIT behind a long answer would sit in its queue).
+                        # #6055: marked first, so that request fails (EngineClosing) instead of ending as a reply
+                        self.closing = True
+                        self.proc.stdin.write("STOP\nQUIT\n")
+                        self.proc.stdin.flush()
+                        self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
+                        self.proc.wait(timeout=ENGINE_QUIT_WAIT_S)
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
+                        self.proc.terminate()
+                        self.proc.wait(timeout=ENGINE_TERM_WAIT_S)
         except subprocess.TimeoutExpired:
             self.proc.kill()
             try:
@@ -4403,7 +4489,27 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--pin-cache-mib", str(pin_mib)]
         args += poly_basinkv_args(cfg, args)
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
+    if is_qwen4_cfg(cfg):                            # #8413: Windows discrete Qwen4 keeps WDDM VRAM and host RAM free
+        engine_exe = exe or cfg.get("exe")
+        args = qwen4_with_windows_vram_rule(cfg, args, announce=announce)
+        args = qwen4_ram_floor_args(
+            cfg, args,
+            takes_flag=(lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None,
+        )
+    args = trace_events_args(args, exe or cfg.get("exe"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
+
+
+def trace_events_args(args: list[str], exe: str | None = None) -> list[str]:
+    """Opt-in lightweight engine trace control lines (TTRACE) when STRATA_TRACE_EVENTS is truthy."""
+    if "--trace-events" in args:
+        return args
+    raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
+    if raw not in ("1", "true", "yes", "on"):
+        return args
+    if not exe or engine_has_text(exe, b"--trace-events") is not True:
+        return args
+    return [*args, "--trace-events"]
 
 
 CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
@@ -4425,6 +4531,257 @@ def conversation_cache_min_tokens_args(args: list[str], exe: str | None = None) 
     if not exe or engine_has_text(exe, b"--conversation-cache-min-tokens") is not True:
         return args
     return [*args, "--conversation-cache-min-tokens", str(CONVERSATION_CACHE_MIN_TOKENS_DEFAULT)]
+
+
+# ---- Windows Qwen4 WDDM VRAM & RAM reserve guard (#8413, the Strata project 0.2.29) ----
+QWEN4_GGUF_VRAM_RESERVE_MIB = 512
+QWEN4_RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"
+QWEN4_RAM_KEEP_MIN_GIB = 5
+QWEN4_RAM_KEEP_MAX_GIB = 8
+QWEN4_RAM_KEEP_FLOOR_FLAG = "--conversation-cache-min-free-mib"
+QWEN4_RAM_OWN_FLAGS = (
+    "--ram-keep-gib", "--resident-budget-gib", "--ram-experts-gb", "--ram-experts-mib",
+    "--resident-experts", "--mmap-experts", "--ssd-experts",
+)
+QWEN4_NO_MEMORY_GUARD_ENV = "STRATA_NO_QWEN4_MEMORY_GUARD"
+QWEN4_MEMORY_GUARD_ENV = "STRATA_QWEN4_MEMORY_GUARD"
+QWEN4_RESERVE_RAISED_NOTE = (
+    "Windows: {mib} MiB of video memory are kept free for the display and your programs "
+    "(below this floor the display driver pages GPU memory to RAM); "
+    "`--vram-reserve-mib N` in this model's options sets a number"
+)
+QWEN4_RAM_KEPT_NOTE = (
+    "The engine keeps {gib} GiB of RAM free for the system and your programs "
+    "(STRATA_RAM_KEEP_GIB in this model's environment changes it, 0 turns it off)"
+)
+_QWEN4_UNIFIED_NV_TOKENS = ("gb10", "grace", "tegra", "jetson")
+
+
+def qwen4_wddm_reserve_floor_mib(vram_gib) -> int | None:
+    """The video memory (MiB) the engine's own Windows WDDM rule keeps free on a discrete card of `vram_gib` GiB
+    (engine/include/strata/core/low_vram_rules.hpp wddm_vram_safety_floor_mib): 1280 from 15 GiB, 960 from 9.5 GiB,
+    640 from 5.5 GiB; None for a smaller card or an unknown size."""
+    try:
+        gib = float(vram_gib or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if gib >= 15.0:
+        return 1280
+    if gib >= 9.5:
+        return 960
+    if gib >= 5.5:
+        return 640
+    return None
+
+
+def qwen4_ram_keep_gib(ram_gib) -> int:
+    """The RAM (GiB) a Windows Qwen4 start asks the engine to keep free: a fifth of the PC's RAM rounded up,
+    clamped to [5, 8] GiB (7 on a 31 GB PC). 0 when the RAM is not known."""
+    try:
+        ram = float(ram_gib or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    if ram <= 0:
+        return 0
+    return int(min(QWEN4_RAM_KEEP_MAX_GIB, max(QWEN4_RAM_KEEP_MIN_GIB, -(-ram * 0.2 // 1))))
+
+
+def qwen4_raised_vram_reserve(args, vram_gib, mine=None, *, add_if_missing: bool = False) -> tuple[list[str], int | None]:
+    """(args, mib): raise Linux-tuned `--vram-reserve-mib 512` to the Windows WDDM floor for this card
+    (qwen4_wddm_reserve_floor_mib), or append `--vram-reserve-mib <floor>` when absent and `add_if_missing=True`
+    (for strata-poly, whose default reserve is 256 MiB on 8 GB cards). Any number the person set (`mine`), any other
+    explicit number, or an unknown/small card stays unchanged."""
+    out = [str(a) for a in (args or [])]
+    flag = "--vram-reserve-mib"
+    floor = qwen4_wddm_reserve_floor_mib(vram_gib)
+    mine_s = [str(a) for a in (mine or [])]
+    if floor is None or flag in mine_s or any(a.startswith(flag + "=") for a in mine_s):
+        return out, None
+    if flag in out[:-1]:
+        at = out.index(flag) + 1
+        if out[at].strip() != str(QWEN4_GGUF_VRAM_RESERVE_MIB) or floor <= QWEN4_GGUF_VRAM_RESERVE_MIB:
+            return out, None
+        out[at] = str(floor)
+        return out, floor
+    for idx, tok in enumerate(out):
+        if tok.startswith(flag + "="):
+            val = tok.split("=", 1)[1].strip()
+            if val != str(QWEN4_GGUF_VRAM_RESERVE_MIB) or floor <= QWEN4_GGUF_VRAM_RESERVE_MIB:
+                return out, None
+            out[idx] = f"{flag}={floor}"
+            return out, floor
+    if add_if_missing:
+        return [*out, flag, str(floor)], floor
+    return out, None
+
+
+def is_qwen4_cfg(cfg: dict | None) -> bool:
+    """True when `cfg` is a Qwen4-35B-A3B run config (arch qwen4exp or qwen4 model_name)."""
+    if not isinstance(cfg, dict):
+        return False
+    return str(cfg.get("arch") or "").lower() == "qwen4exp" or "qwen4" in str(cfg.get("model_name") or "").lower()
+
+
+def _qwen4_is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _qwen4_guard_off(cfg: dict | None) -> bool:
+    return os.environ.get(QWEN4_NO_MEMORY_GUARD_ENV) == "1" or (cfg or {}).get("memory_guard") is False
+
+
+def _qwen4_guard_asked(cfg: dict | None) -> bool:
+    return (cfg or {}).get("memory_guard") is True or os.environ.get(QWEN4_MEMORY_GUARD_ENV) == "1"
+
+
+def qwen4_windows_discrete_card(cfg: dict | None) -> bool:
+    """True when this start runs on a discrete CUDA/HIP GPU (excludes UMA APUs and NVIDIA unified-memory chips).
+    False when it cannot be read so nothing is changed."""
+    backend = str((cfg or {}).get("backend") or "cuda").lower()
+    if backend not in ("cuda", "hip"):
+        return False
+    try:
+        from strata_control import engine_component
+        if backend == "hip":
+            archs = [str(a).lower() for a in engine_component.hip_archs_present()]
+            return bool(archs) and not any(a in HIP_IGPU_ARCHS for a in archs)
+        names = [str(n).lower() for n in engine_component._smi_query("name") if str(n).strip()]
+        if not names:
+            return False
+        gpus = (cfg or {}).get("gpu")
+        dev = gpus[0] if isinstance(gpus, list) and gpus else (gpus if isinstance(gpus, int) and not isinstance(gpus, bool) else 0)
+        name = names[dev] if isinstance(dev, int) and 0 <= dev < len(names) else names[0]
+        return not any(tok in name for tok in _QWEN4_UNIFIED_NV_TOKENS)
+    except Exception:                                      # noqa: BLE001 - unreadable card changes nothing
+        return False
+
+
+def qwen4_windows_card_gib(cfg: dict | None) -> float | None:
+    """The video memory (GiB) of the discrete card this Windows start uses; None when it cannot be read."""
+    backend = str((cfg or {}).get("backend") or "cuda").lower()
+    try:
+        from strata_control import engine_component
+        if backend == "hip":
+            adapters = engine_component.windows_display_adapters()
+            devices = {c.get("device") for c in engine_component.windows_amd_cards(adapters)}
+            sizes = [float(a.get("vram_gb") or 0.0) for a in adapters if a.get("device") in devices]
+            return max(sizes) if sizes and max(sizes) > 0 else None
+        gl = gpu_list(cfg or {})
+        got = gpu_vram_mib(gl or [0], hip=False)
+        if got:
+            vals = [float(v) for v in got.values() if v and v > 0]
+            return min(vals) / 1024.0 if vals else None
+        return None
+    except Exception:                                      # noqa: BLE001 - unreadable card changes nothing
+        return None
+
+
+def _qwen4_host_ram_gib() -> float:
+    """Total physical host RAM in GiB (0.0 when unavailable)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemStat(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            *[(n, ctypes.c_ulonglong) for n in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
+                                                                "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
+                                                                "ullAvailExtendedVirtual")]]
+            ms = _MemStat(dwLength=ctypes.sizeof(_MemStat))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)) and ms.ullTotalPhys > 0:
+                return float(ms.ullTotalPhys) / float(1 << 30)
+        from strata_control import cgroup_memory
+        total, _ = cgroup_memory.ram_bytes()
+        if total and total > 0:
+            return float(total) / float(1 << 30)
+    except Exception:                                      # noqa: BLE001 - fallback below
+        pass
+    try:
+        import psutil
+        return float(psutil.virtual_memory().total) / float(1 << 30)
+    except Exception:                                      # noqa: BLE001 - unknown RAM keeps nothing
+        return 0.0
+
+
+def qwen4_memory_guard_on(cfg: dict | None, *, windows: bool | None = None, discrete: bool | None = None) -> bool:
+    """#8413: True when the Windows Qwen4 memory guard applies (CUDA/HIP discrete card, not disabled by
+    `"memory_guard": false` or STRATA_NO_QWEN4_MEMORY_GUARD=1). Default ON on Windows; opt-in on Linux via
+    `"memory_guard": true` or STRATA_QWEN4_MEMORY_GUARD=1 (RAM rules only; VRAM WDDM floor is Windows-only)."""
+    if not isinstance(cfg, dict) or _qwen4_guard_off(cfg) or not is_qwen4_cfg(cfg):
+        return False
+    if str(cfg.get("backend") or "cuda").lower() not in ("cuda", "hip"):
+        return False
+    if not (_qwen4_is_windows() if windows is None else windows) and not _qwen4_guard_asked(cfg):
+        return False
+    return qwen4_windows_discrete_card(cfg) if discrete is None else bool(discrete)
+
+
+def qwen4_with_windows_vram_rule(cfg: dict, args: list[str], *, windows: bool | None = None,
+                                 discrete: bool | None = None, vram_gib: float | None = None,
+                                 announce: bool = True) -> list[str]:
+    """Windows-only WDDM VRAM reserve guard for Qwen4 (#8413): raises Linux-tuned `--vram-reserve-mib 512` to the
+    card's WDDM floor (1280 / 960 / 640 MiB), and supplies that floor when omitted on strata-poly."""
+    if not (_qwen4_is_windows() if windows is None else windows) or not qwen4_memory_guard_on(
+        cfg, windows=windows, discrete=discrete
+    ):
+        return args
+    if vram_gib is None:
+        vram_gib = qwen4_windows_card_gib(cfg)
+    out, mib = qwen4_raised_vram_reserve(args, vram_gib, user_args.capture(cfg), add_if_missing=poly_engine(cfg))
+    if mib is None:
+        return args
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {QWEN4_RESERVE_RAISED_NOTE.format(mib=mib)}", flush=True)
+    return out
+
+
+def qwen4_ram_keep_for(cfg: dict, args: list[str], *, ram_gib: float | None = None,
+                       windows: bool | None = None, discrete: bool | None = None) -> int:
+    """GiB of host RAM to keep free for a Qwen4 start (#8413), or 0 when off / overridden by explicit RAM flags."""
+    if not qwen4_memory_guard_on(cfg, windows=windows, discrete=discrete):
+        return 0
+    arg_strs = [str(a) for a in (args or [])]
+    if any(f in arg_strs or any(a.startswith(f + "=") for a in arg_strs) for f in QWEN4_RAM_OWN_FLAGS):
+        return 0
+    own = (cfg.get("env") or {}).get(QWEN4_RAM_KEEP_ENV, os.environ.get(QWEN4_RAM_KEEP_ENV))
+    if own is not None and str(own).strip() != "":
+        try:
+            return max(0, int(float(own)))
+        except ValueError:
+            return 0
+    if ram_gib is None:
+        ram_gib = _qwen4_host_ram_gib()
+    return qwen4_ram_keep_gib(ram_gib)
+
+
+def qwen4_with_ram_keep_env(cfg: dict, args: list[str], env: dict, *, ram_gib: float | None = None,
+                            windows: bool | None = None, discrete: bool | None = None,
+                            announce: bool = True) -> dict:
+    """Populate STRATA_RAM_KEEP_GIB in `env` for guarded Qwen4 starts when not already set."""
+    if QWEN4_RAM_KEEP_ENV in env:
+        return env
+    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    if keep <= 0:
+        return env
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {QWEN4_RAM_KEPT_NOTE.format(gib=keep)}", flush=True)
+    env[QWEN4_RAM_KEEP_ENV] = str(keep)
+    return env
+
+
+def qwen4_ram_floor_args(cfg: dict, args: list[str], *, takes_flag=None, ram_gib: float | None = None,
+                         windows: bool | None = None, discrete: bool | None = None) -> list[str]:
+    """Append `--conversation-cache-min-free-mib N` matching the RAM headroom floor when unset."""
+    flag = QWEN4_RAM_KEEP_FLOOR_FLAG
+    arg_strs = [str(a) for a in (args or [])]
+    if flag in arg_strs or any(a.startswith(flag + "=") for a in arg_strs):
+        return args
+    keep = qwen4_ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    if keep <= 0 or keep * 1024 <= 2560:
+        return args
+    if takes_flag is not None and takes_flag(flag) is False:
+        return args
+    return [*args, flag, str(keep * 1024)]
 
 
 DRAFT_COSTS_DEFAULT = draft_costs_default()    # "draft_costs": true / false in a config overrides it
@@ -4666,6 +5023,8 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
         env[str(k)] = str(v)
+    if is_qwen4_cfg(cfg):                            # #8413: Windows Qwen4 keeps host RAM free (STRATA_RAM_KEEP_GIB)
+        qwen4_with_ram_keep_env(cfg, user_args.merge(list(cfg.get("args") or []), user_args.capture(cfg)), env)
     # #6497: honor an explicit CPU thread cap (`--pool-workers N` or `threads`) in OpenMP/BLAS runtimes too unless
     # the user already set OMP_NUM_THREADS explicitly.
     pw = _configured_pool_workers(cfg)
@@ -5103,22 +5462,60 @@ class Service:
 
     def _system_turn_end(self, ids) -> int | None:
         """Index in `ids` where leading system/tools turns end (before `Thinking effort level:` on Inkling 2 and
-        before the first non-system turn)."""
+        before the first non-system turn).  Returns None when the prompt has no leading system/developer turn."""
+        if getattr(self.tok, "pre", "") == "laguna":
+            return None
         opens = [i for i, t in enumerate(ids) if t in self.turn_ids]
         if not opens:
             return None
-        if self.call_format != "inkling":
-            return opens[1] if len(opens) > 1 else None
-        sys_id = self.tok.encode("<|message_system|>", parse_special=True)
-        sys_tok = sys_id[0] if len(sys_id) == 1 else None
-        for idx, p in enumerate(opens):
-            if sys_tok is not None and ids[p] != sys_tok:
-                return p
-            nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
-            head = self.tok.decode(ids[p:min(nxt, p + 64)])
-            if "Thinking effort level:" in head:
-                return p
-        return None
+        if self.call_format == "inkling":
+            sys_id = self.tok.encode("<|message_system|>", parse_special=True)
+            sys_tok = sys_id[0] if len(sys_id) == 1 else None
+            if sys_tok is not None and ids[opens[0]] != sys_tok:
+                return None
+            for idx, p in enumerate(opens):
+                if sys_tok is not None and ids[p] != sys_tok:
+                    return p
+                nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
+                head = self.tok.decode(ids[p:min(nxt, p + 64)])
+                if "Thinking effort level:" in head:
+                    return p
+            return None
+        if self.call_format == "dsml":
+            p = opens[0]
+            if p <= 0:
+                return None
+            special = getattr(self.tok, "special_ids", None) or {}
+            bos_ids = {special[k] for k in ("tokenizer.ggml.bos_token_id", "bos") if k in special}
+            body = [t for t in ids[:p] if t not in bos_ids]
+            if not body:
+                return None
+            txt = self.tok.decode(body)
+            for mark in ("<｜begin▁of▁sentence｜>", "<|begin_of_sentence|>", "<bos>", "<s>"):
+                txt = txt.replace(mark, "")
+            return p if txt.strip() else None
+        if self.qwen4:
+            # Qwen4 emits `<|im_start|>system\nReasoning effort is set to ...` (+ tools) as its first turn, followed
+            # by separate `<|im_start|>system\n...` turns for leading system/developer messages before the first
+            # non-system turn.
+            def _is_qwen4_system(pos: int, nxt: int) -> bool:
+                role_head = self.tok.decode(ids[pos + 1:min(nxt, pos + 16)])
+                return role_head.startswith("system\n")
+            if len(opens) < 2 or not _is_qwen4_system(opens[0], opens[1]):
+                return None
+            for idx in range(1, len(opens)):
+                p = opens[idx]
+                nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
+                if not _is_qwen4_system(p, nxt):
+                    return p
+            return None
+        if len(opens) < 2:
+            return None
+        head = self.tok.decode(ids[opens[0]:min(opens[1], opens[0] + 16)])
+        header_line = head.split("\n", 1)[0].lower()
+        if "system" not in header_line and "developer" not in header_line:
+            return None
+        return opens[1]
 
     def keep_start(self, ids, seed: bool = False) -> None:
         """"warm_start": keep the prompt's static system/tools prefix for start_warm(), when it is long and not the one
@@ -5154,14 +5551,76 @@ class Service:
         path = self.warm_path()
         return path.with_name(f"{path.name}-{hashlib.sha256(json.dumps(self.warm_ids).encode()).hexdigest()[:16]}.bin")
 
-    def pin_start(self, make: bool = False) -> bool:
-        """"warm_start" with an engine that pins (strata-poly's INFO pinned_tokens, one conversation at a time): the
-        kept start is pinned from its session file, and a chat that begins with it goes on from there whatever the
-        engine read in between.  `make`: the engine has just read the kept start (start_warm(): there was no file, or
-        the engine refused it - another engine version's, another model file's), and the file is written from that
-        first.  The caller holds self.fifo.  False: nothing is pinned, and requests read the start as before."""
+    def _can_batch_pin_start(self) -> bool:
+        """True when a single `--batch` engine supports named `PIN_CUR`/`PIN_LOAD` warm-start pinning."""
         info = getattr(self.engine, "info", None) or {}
-        if not self.warm_ids or "pinned_tokens" not in info or getattr(self.engine, "batch", False):
+        return (
+            bool(getattr(self.engine, "batch", False))
+            and not hasattr(self.engine, "engines")
+            and "pinned_tokens" in info
+            and "pinned_slots" in info
+            and hasattr(self.engine, "pin_cur")
+            and hasattr(self.engine, "pin_load")
+        )
+
+    def _batch_slots_busy(self) -> bool:
+        slot_cv = getattr(self.engine, "slot_cv", None)
+        if slot_cv is not None:
+            with slot_cv:
+                return any(getattr(self.engine, "slot_busy", ()))
+        return any(getattr(self.engine, "slot_busy", ()))
+
+    @contextlib.contextmanager
+    def _hold_batch_ctl(self):
+        ctl = getattr(self.engine, "ctl", None)
+        if ctl is None or getattr(self.engine, "_ctl_held", False):
+            yield True
+            return
+        if not ctl.acquire(timeout=min(5.0, getattr(self.engine, "CONTROL_WAIT_S", 5.0))):
+            yield False
+            return
+        self.engine._ctl_held = True
+        try:
+            yield True
+        finally:
+            self.engine._ctl_held = False
+            ctl.release()
+
+    def pin_start(self, make: bool = False) -> bool:
+        """"warm_start" with an engine that pins (strata-poly's INFO pinned_tokens): the kept start is pinned from
+        its session file, and a chat that begins with it goes on from there whatever the engine read in between.
+        `make`: the engine has just read the kept start (start_warm(): there was no file, or the engine refused it -
+        another engine version's, another model file's), and the file is written from that first.  The caller holds
+        self.fifo.  False: nothing is pinned, and requests read the start as before."""
+        info = getattr(self.engine, "info", None) or {}
+        if not self.warm_ids or "pinned_tokens" not in info or hasattr(self.engine, "engines"):
+            return False
+        if getattr(self.engine, "batch", False):
+            if not self._can_batch_pin_start():
+                return False
+            path = self.pin_path()
+            with self._hold_batch_ctl() as got_ctl:
+                if not got_ctl or self._batch_slots_busy():
+                    return False
+                try:
+                    if make:
+                        r = self.engine.pin_cur("_warm_start", resident="ram", path=str(path), save=True)
+                        for old in path.parent.glob(f"{self.warm_path().name}-*.bin"):
+                            if old != path:                     # an earlier start's
+                                with contextlib.suppress(OSError):
+                                    old.unlink()
+                    else:
+                        if not path.is_file():
+                            return False
+                        r = self.engine.pin_load("_warm_start", str(path))
+                except (SessionRefused, EngineDied, ValueError, OSError) as e:
+                    print(f"[strata] warm start: the kept prompt start is not pinned from {path.name} ({e})",
+                          flush=True)
+                    return False
+            print(f"[strata] warm start: the {r['tokens']}-token prompt start is pinned from {path.name} "
+                  f"({r['bytes'] >> 20} MiB, {r['ms'] / 1000:.1f} s)", flush=True)
+            return True
+        if not hasattr(self.engine, "session_file"):
             return False
         path = self.pin_path()
         try:
@@ -5262,6 +5721,32 @@ class Service:
             try:
                 with self.fifo:
                     if self.pin_start():                # no read: also after a request that came first
+                        return
+                    if self._can_batch_pin_start():
+                        # Hold ctl atomically across prefill_only + PIN_CUR so no concurrent --batch request can
+                        # overwrite sequence 0 between prompt prefill and pin capture (no TOCTOU).
+                        with self._hold_batch_ctl() as got_ctl:
+                            if not got_ctl or stop.is_set() or self._batch_slots_busy():
+                                took = time.perf_counter() - t0
+                                print(f"[strata] warm start: stopped for a request after {took:.1f} s", flush=True)
+                                return
+                            print(f"[strata] warm start: reading the {len(ids)}-token prompt start kept last time",
+                                  flush=True)
+                            gen = self.engine.generate(ids, 0, {}, stop, prefill_only=True)
+                            try:
+                                for _ in gen:
+                                    if stop.is_set():
+                                        break
+                            finally:
+                                gen.close()
+                            took = time.perf_counter() - t0
+                            last = getattr(self.engine, "last", None) or {}
+                            completed = (not stop.is_set() and last.get("finish") != "cancel"
+                                         and not self._batch_slots_busy())
+                            print(f"[strata] warm start: read {len(ids)} tokens in {took:.1f} s" if completed else
+                                  f"[strata] warm start: stopped for a request after {took:.1f} s", flush=True)
+                            if completed:
+                                self.pin_start(make=True)
                         return
                     if not stop.is_set():
                         print(f"[strata] warm start: reading the {len(ids)}-token prompt start kept last time",
@@ -5463,6 +5948,17 @@ class Service:
         self.counter = (key, other)
         return other
 
+    def supported_reasoning_efforts(self) -> list[str] | None:
+        """Reasoning-effort levels accepted by the loaded model family (matches frontend.effort_kwargs), or None when
+        not known accurately for this model/template."""
+        if self.hy4:
+            return ["none", "high", "max"]
+        if self.call_format == "inkling":
+            return ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        if self.qwen4:
+            return ["none", "low", "high", "xhigh"]
+        return None
+
     def v1_models(self) -> list[dict]:
         """GET /v1/models: the loaded model under its name and each alias (#297), listed while unloaded when it loads on
         use (like llama-server's router), and the image model.  #38: with switch_on_request every installed model that
@@ -5475,6 +5971,9 @@ class Service:
                  "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx, "meta": {"n_ctx": ctx},
                  "architecture": {"input_modalities": ["text", "image"] if self.vision is not None or self.has_vision() else ["text"],
                                   "output_modalities": ["text"]}}
+        efforts = self.supported_reasoning_efforts()
+        if efforts:
+            model["supported_reasoning_efforts"] = efforts
         if not loaded and (self.switch_on_request or self.idle_unload_s or getattr(self.engine, "unloaded", False)):
             model["status"] = {"value": "unloaded"}       # like llama-server's router: listed, loads on use
             loaded = True
@@ -6289,13 +6788,40 @@ class Service:
         """Default Inkling 2 Mini reasoning_effort when neither request nor config sets one."""
         return inkling_default_effort(self.model, getattr(self.engine, "model_path", None))
 
+    @staticmethod
+    def _explicitly_asked_thinking(req) -> bool:
+        """True when the request itself explicitly requested thinking/reasoning_effort (not merely defaulted by the
+        template or filled in by with_shared() from shared/config defaults)."""
+        if not isinstance(req, dict) or req.get("_strata_effort_defaulted"):
+            return False
+        ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
+        if ctk.get("enable_thinking") is True:
+            return True
+        effort = req.get("reasoning_effort")
+        if effort in (None, "") and isinstance(req.get("reasoning"), dict):
+            effort = req["reasoning"].get("effort")
+        if effort in (None, ""):
+            effort = ctk.get("reasoning_effort") or ctk.get("thinking_mode")
+        if effort not in (None, "", False) and str(effort).strip().lower() not in ("none", "off", "disabled", "false"):
+            return True
+        th = req.get("thinking")
+        if isinstance(th, dict) and th.get("type") in ("enabled", "adaptive"):
+            return True
+        oc = req.get("output_config")
+        if isinstance(oc, dict) and oc.get("effort") not in (None, "", "none", "off"):
+            return True
+        return False
+
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
         s = self.shared
         effort = self.effort_default()
         if not s and effort is None:
+            if isinstance(req, dict) and "_strata_effort_defaulted" in req:
+                return {k: v for k, v in req.items() if k != "_strata_effort_defaulted"}
             return req
         req = dict(req)
+        req.pop("_strata_effort_defaulted", None)
         if "max_tokens" in s and not req.get("max_tokens") and not req.get("max_completion_tokens"):
             req["max_tokens"] = s["max_tokens"]
         if effort is not None:
@@ -6304,11 +6830,13 @@ class Service:
                 if req.get("reasoning_effort") in (None, "") and not req.get("reasoning") and \
                         "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
                     req["reasoning_effort"] = effort
+                    req["_strata_effort_defaulted"] = True
             elif not req.get("thinking") and not req.get("output_config"):
                 if effort in ("none", "off") or effort == 0:
                     req["thinking"] = {"type": "disabled"}
                 else:                       # "thinking" too: under "on_request" an effort alone does not think
                     req["thinking"], req["output_config"] = {"type": "adaptive"}, {"effort": effort}
+                    req["_strata_effort_defaulted"] = True
         return req
 
     def start_telemetry(self):
@@ -6463,6 +6991,73 @@ class Service:
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static": static, "history": tel["history"], "time": now}
+
+    def trace_snapshot(self, since_ms: int | None = None, until_ms: int | None = None) -> dict:
+        """GET /v1/trace: bounded ring buffer of lightweight engine trace events for external profilers."""
+        now_ms = int(time.time() * 1000)
+        raw_events: list[dict] = []
+        binary_trace = False
+        eng = getattr(self, "engine", None)
+        if eng is not None:
+            binary_trace = bool(getattr(eng, "binary_trace_events", False))
+            lock = getattr(eng, "_trace_lock", None)
+            buf = getattr(eng, "trace_events", None)
+            if buf is not None:
+                if lock is not None:
+                    with lock:
+                        raw_events = list(buf)
+                else:
+                    raw_events = list(buf)
+        if not raw_events:
+            with self.status_lock:
+                hist = list(self.history)
+            for rec in hist:
+                t_start_s = rec.get("time")
+                if not isinstance(t_start_s, (int, float)):
+                    continue
+                dur_s = rec.get("duration_s")
+                prompt_ms = float(rec.get("prompt_ms") or 0.0)
+                decode_ms = float(rec.get("decode_ms") or 0.0)
+                dur_ms = (prompt_ms + decode_ms) or (float(dur_s or 0.0) * 1000.0)
+                end_ms = int(round(float(t_start_s) * 1000.0 + dur_ms))
+                raw_events.append({
+                    "kind": "request_done",
+                    "source": "history_fallback",
+                    "ts_ms": end_ms,
+                    "dur_ms": round(dur_ms, 2),
+                    "prompt_tokens": int(rec.get("prompt_tokens") or 0),
+                    "reused": int(rec.get("reused") or 0),
+                    "prompt_read": int(rec.get("prompt_read") or 0),
+                    "prompt_ms": round(prompt_ms, 2),
+                    "generated": int(rec.get("engine_generated") or rec.get("output_tokens") or 0),
+                    "decode_ms": round(decode_ms, 2),
+                    "finish": str(rec.get("finish") or ""),
+                    "hit_rate": rec.get("hit_rate"),
+                    "pcie_share": rec.get("pcie_share"),
+                })
+        events: list[dict] = []
+        for ev in raw_events:
+            ts = ev.get("ts_ms")
+            if not isinstance(ts, (int, float)):
+                continue
+            dur = float(ev.get("dur_ms") or 0.0)
+            start_ts = float(ts) - max(0.0, dur)
+            if since_ms is not None and float(ts) < float(since_ms):
+                continue
+            if until_ms is not None and start_ts > float(until_ms):
+                continue
+            events.append(ev)
+        return {
+            "schema": "polystrata.trace/v1",
+            "server_time_ms": now_ms,
+            "engine": {
+                "model": self.model,
+                "backend": getattr(self, "backend", None),
+                "binary_trace": binary_trace,
+                "max_context": self.reported_ctx(),
+            },
+            "events": events,
+        }
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -7169,6 +7764,16 @@ class Service:
             print("[strata] strata_prefix ignored: the request has images", flush=True)
             return {}
         what = ",".join(f"{k}={v}" for k, v in spec.items())
+
+        def safe_head_ids(msgs):
+            """_head_prefix_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
+            head that holds only the system message, and the app marks exactly that head on the first turn of an agent chat.  The request goes on without a pinned prefix, said in the log."""
+            try:
+                return self._head_prefix_ids(msgs, tools, kwargs)
+            except ValueError as e:                           # TemplateRequestError is one; so is any refusal of the template's raise_exception
+                print(f"[strata] strata_prefix {what} ignored: the chat template does not render that part of the conversation alone ({e})", flush=True)
+                return None
+
         if "tokens" in spec:
             n = spec["tokens"]
         elif "messages" in spec:
@@ -7177,7 +7782,10 @@ class Service:
                 print(f"[strata] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and the "
                       "prefix must leave at least the last one", flush=True)
                 return {}
-            n = self._lcp_len(self._head_prefix_ids(messages[:k], tools, kwargs), ids)
+            head = safe_head_ids(messages[:k])
+            if head is None:
+                return {}
+            n = self._lcp_len(head, ids)
         else:
             i, chars = spec["message"], spec["chars"]
             text = messages[i].get("content") if 0 <= i < len(messages) else None
@@ -7185,7 +7793,10 @@ class Service:
                 print(f"[strata] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
                 return {}
             cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
-            n = self._lcp_len(self._head_prefix_ids(cut, tools, kwargs), ids)
+            head = safe_head_ids(cut)
+            if head is None:
+                return {}
+            n = self._lcp_len(head, ids)
         if n < 1 or n >= len(ids) - 1:
             print(f"[strata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
                   f"(common start {n})", flush=True)
@@ -7470,6 +8081,9 @@ class Service:
         # apps; the request's own fields win over all of them
         # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling,
         # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
+        explicit_thinking = self._explicitly_asked_thinking(sampling)
+        if isinstance(sampling, dict) and "_strata_effort_defaulted" in sampling:
+            sampling = {k: v for k, v in sampling.items() if k != "_strata_effort_defaulted"}
         mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
         card = {} if mtp_greedy else model_card_sampling(
             self.model_arch, thinking,
@@ -7696,14 +8310,24 @@ class Service:
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
+                        prefix_at = None
+                        eng_info = getattr(self.engine, "info", None)
+                        if (not emb and isinstance(eng_info, dict)
+                                and eng_info.get("prefix_at") == 1
+                                and int(eng_info.get("shared_prefix_mib") or 0) > 0
+                                and getattr(self.engine, "hy4_engine", False) is not True):
+                            end = self._system_turn_end(prompt)
+                            if end is not None and 256 <= end < len(prompt) - 1:
+                                prefix_at = end
                         held = hold_end is not None and budget is not None
-                        if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
-                            pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
-                            pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
-                        elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
-                            pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
+                        if held or prefix_at is not None or (sampling and (HOLD_KEY in sampling or PREFIX_AT_KEY in sampling)):
+                            pass_sampling = {k: v for k, v in (sampling or {}).items() if k not in (HOLD_KEY, PREFIX_AT_KEY)}
+                            if held:
+                                pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
+                            if prefix_at is not None:
+                                pass_sampling[PREFIX_AT_KEY] = int(prefix_at)
                         else:
-                            pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
+                            pass_sampling = sampling   # no hold/prefix_at: the engine gets the caller's own sampler object, as before P2
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
@@ -8092,7 +8716,8 @@ class Service:
                                       f"has no answer: only {max_new} tokens were left of the {ctx}. A larger "
                                       "--max-context in strata-<model>.json, or \"drop_oldest\": true there, leaves "
                                       "room for the conversation to go on", flush=True)
-                            elif finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
+                            elif (finish == "length" and parser.state in ("reasoning", "rcall")
+                                  and not (max_new == 1 and not explicit_thinking)):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
@@ -9097,6 +9722,19 @@ def make_handler(svc: Service):
                 if self._authorized():
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
                     self._json(200, svc.metrics(all_requests="requests=all" in self.path))
+                return
+            if path == "/v1/trace":
+                if self._authorized_telemetry():
+                    qs = parse_qs(urlsplit(self.path).query)
+                    def _qint(name):
+                        vals = qs.get(name)
+                        if not vals:
+                            return None
+                        try:
+                            return int(vals[0])
+                        except (TypeError, ValueError):
+                            return None
+                    self._json(200, svc.trace_snapshot(since_ms=_qint("since_ms"), until_ms=_qint("until_ms")))
                 return
             if path == "/v1/telemetry":
                 if self._authorized_telemetry():
@@ -10283,6 +10921,8 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
+            if isinstance(req, dict) and "_strata_effort_defaulted" in req:
+                req = {k: v for k, v in req.items() if k != "_strata_effort_defaulted"}
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}

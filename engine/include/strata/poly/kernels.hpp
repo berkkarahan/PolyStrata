@@ -279,13 +279,23 @@ void geglu_rows(const float* gate_up, float* out, int n, int rows, void* stream,
 void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, void* stream);
 /// The routing of `rows` tokens from their router scores (n_expert a token, times in_scale), as an architecture's
 /// route() does it on the host: probabilities by `gate` (0 softmax, 1 sigmoid, 2 sqrt(softplus), 3 sigmoid with the
-/// pick on the bare scores), the n_used largest of the probabilities plus `bias` (null: none), the lower expert
-/// first among equals; their weights are the probabilities, with `norm` divided by their sum (ggml's floor under
-/// it), times escale[expert] (null: none), times w_scale (0: not).  ids and w: n_used a token, on the card.  Gate 3
-/// is llama.cpp's SIGMOID_LOGIT_ADD, Kolibri 1's: the weights are sigmoid(scores) and the pick is scores + bias.
+/// pick on the bare scores, 4 softmax over only the chosen experts with the pick on scaled scores + bias), the n_used
+/// largest of the probabilities plus `bias` (null: none), the lower expert first among equals; their weights are the
+/// probabilities, with `norm` divided by their sum (ggml's floor under it), times escale[expert] (null: none), times
+/// w_scale (0: not).  ids and w: n_used a token, on the card.  Gate 3 is llama.cpp's SIGMOID_LOGIT_ADD, Kolibri 1's:
+/// the weights are sigmoid(scores) and the pick is scores + bias.  Gate 4 (kGateSoftmaxLogitAdd) is --cache-bias for
+/// softmax routers: pick Top-K on `logits * in_scale + bias`, then compute final weights via softmax over ONLY the
+/// chosen `n_used` unbiased scaled logits `exp(raw[id_k] - mx_chosen) / sum`, matching CPU Engine::route_cached().
 /// Throws std::invalid_argument past 512 experts.
+inline constexpr int kGateSoftmaxLogitAdd = 4;
+/// Opt-in GPU-native pruning (Metal): when gpu_route_top > 0 or gpu_skip_weight > 0, pruned slots receive
+/// ids[k] = -1 and w[k] = 0.0f (keeping at least gpu_skip_min experts when gpu_skip_weight > 0); with tail_renorm,
+/// kept weights are renormalized to preserve routing energy.  When skip_cnt is non-null (two uint32_t device
+/// counters), atomically adds [n_skipped, n_used] per row.  Default arguments take the bit-identical path.
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
-                const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream);
+                const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream,
+                int gpu_route_top = 0, float gpu_skip_weight = 0.0f, int gpu_skip_min = 2,
+                bool tail_renorm = false, uint32_t* skip_cnt = nullptr);
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
@@ -337,19 +347,21 @@ struct ExpertBell {
     uint32_t pad3[15];
     BellDeferSlot dslot[2];    ///< ping-pong job descriptions indexed by (ring_seq & 1)
 };
-/// Picks ids[0..rows*n_used) with weights w at layer `layer`: the ones whose slots[] entry is null, at a place
-/// under skip_from, go into the bell, x (rows*n floats) into hx, and the bell rings (seq[0] counts the rings;
-/// seq[1] is this one, or 0 when there is none).  One block.  CUDA and HIP.
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
-               const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1);
+/// Picks ids[0..rows*n_used) with weights w at layer `layer`: the ones in [0, n_expert) whose slots[] entry is null,
+/// at a place under skip_from, go into the bell, x (rows*n floats) into hx, and the bell rings (seq[0] counts the
+/// rings; seq[1] is this one, or 0 when there is none).  One block.  CUDA and HIP.
+void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream,
+               int rows = 1);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
-/// Doorbell ring with Expert Deferral: misses whose min rank across the call's rows is >= defer_from go into the
-/// deferred share (seq[3]), the rest into the immediate share (seq[1]); seq[2] (previous layer's pending deferred ring)
-/// is preserved for bell_add_defer().  Pass defer_from >= n_used on layers that must not defer (e.g. the last MoE layer).
-void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from,
-                     int defer_from, int layer, const float* x, float* hx0, float* hx1, int n, ExpertBell* bell,
-                     uint32_t* seq, void* stream, int rows = 1);
+/// Doorbell ring with Expert Deferral: misses in [0, n_expert) whose min rank across the call's rows is >= defer_from
+/// go into the deferred share (seq[3]), the rest into the immediate share (seq[1]); seq[2] (previous layer's pending
+/// deferred ring) is preserved for bell_add_defer().  Pass defer_from >= n_used on layers that must not defer (e.g.
+/// the last MoE layer).
+void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used,
+                     int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
+                     ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1);
 /// Doorbell merge with Expert Deferral: waits for seq[2] (previous layer's deferred share in hy_def0/1, added onto
 /// def_acc) and seq[1] (current layer's immediate share in hy_imm, added onto imm_acc), then advances seq[2] = seq[3],
 /// seq[3] = 0, seq[1] = 0.
@@ -677,5 +689,23 @@ void dsv4_attend(const float* q, const uint16_t* raw, int ring, int window, cons
                  float scale, int64_t pos, int rows, void* stream, const long long* at = nullptr, int room = 0);
 /// y[g][t] = x[t][g] for `rows` tokens of `groups` groups of n values; with back, y[t][g] = x[g][t].
 void permute_groups(const float* x, float* y, int n, int groups, int rows, bool back, void* stream);
+
+#if defined(STRATA_GPU_METAL)
+struct MmvqIdsGuSwiglu {
+    const void* const* table;
+    const int32_t* ids;
+    std::size_t gate_offset;
+    std::size_t up_offset;
+    const void* x;
+    std::size_t x_stride;
+    int x_every;
+    void* q8_out;
+    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (count <= 64)
+    bool group_ready = false;  ///< true if native_mmvq_ids_group() already filled group_buf for this ids array
+};
+bool native_mmvq_ids_gu_swiglu_q8_supported(int ggml_type);
+bool native_mmvq_ids_gu_swiglu_q8(int ggml_type, const MmvqIdsGuSwiglu& ids, int count, int n_in, int n_ff,
+                                  void* stream);
+#endif
 
 }  // namespace strata::poly

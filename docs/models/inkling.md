@@ -320,7 +320,7 @@ RX 9060 XT on Linux ([#309](https://github.com/simplexai-labs/PolyStrata/issues/
 
 Not run yet: `--expert-gpu` on two cards (built but not run), `--layer-split`
 on two unequal cards (below; it has run on two RTX 2070 Super), UD-Q4_K_XL on the 8 GB card and UD-Q4_K_XL on a Mac.
-Pictures go through Unsloth's `mmproj-F16.gguf`, read on the GPU (CUDA or Apple Silicon Metal) or on the CPU (`--vision cpu`).
+Pictures go through Unsloth's `mmproj-F16.gguf`, read on the GPU (CUDA, AMD HIP on Linux, or Apple Silicon Metal) or on the CPU (`--vision cpu`). On an AMD card on Linux pictures are opt-in: without `--vision` the model answers in text as before, and with `--vision gpu` (or `cpu`) setup builds the picture readers beside strata-poly (`tools/vision`: the HIP reader, and the CPU reader to fall back on), as for the own-path families. Measured on an RX 7900 XTX (gfx1100, ROCm 7 wheels, Linux): the HIP reader matched the CPU reader on three pictures (`compare_towers.py`: global cosine 0.999998, smallest per-token cosine 0.99973) in 0.26-0.40 s a picture against 2.1-3.2 s on the CPU, took 791 MiB of VRAM at 1,024 image tokens, and the model described an illustration and a Blender render correctly through the server (6-8 s a request). The Windows HIP build has no picture reader beside strata-poly yet.
 Setup downloads the DFlash2 drafter (`Inkling-2-Mini-DFlash2-mix.safetensors`, 0.55 GB) and enables `--draft-model` by default on
 a Mac or an NVIDIA card that holds all of the model's experts (`--no-draft` or `--mtp off` at setup leaves it off; on a
 card that holds only part of the experts it stays off by default so it does not crowd out cached experts, and `--mtp on`
@@ -419,6 +419,21 @@ A larger `--prompt-batch` reads a long prompt faster by itself (7,580 tokens: 69
 that costs nothing. With the experts' cache frozen (`--expert-swaps 0`) 40 tokens written after the 2,048-token prompt are the
 same with and without it. Not measured: a card that holds every expert (nothing is staged there), a CPU share of the
 experts, a Mac, an AMD card (the code is the same, not built), and `--layer-split`.
+
+## Writing faster when the CPU computes experts: four NVFP4 rows at a time
+
+The experts the card does not hold are computed on the CPU. UD-Q4_K_XL's are NVFP4 (layers 0 to 19), and the CPU's
+NVFP4 dot product was bound by its instructions, not by the RAM: with 14 threads of an i9-12900H it read 42.2 GB/s of
+weights where Q4_K and Q8_0 reach the RAM's 63-65 GB/s. The CPU now computes four NVFP4 weight rows against an
+activation row at a time (AVX2, and AVX-VNNI where the CPU has it), which loads the activations once for the four
+rows and puts a block's codes in order with fewer shuffles: 48.4 GB/s with 14 threads, 12.2 instead of 9.8 GB/s on
+one performance core. Every value has the bits of the one-row kernel (`poly_cpu_x4_test`), so the answers do not change.
+
+On an RTX 4060 Laptop (8 GB) with that i9-12900H, UD-Q4_K_XL, 14 threads, a short chat with the experts held still
+(`STRATA_FREEZE_EXPERTS=1 --expert-swaps 0`, so the CPU computes the most): 21.3 instead of 19.7 tokens/s once the
+runs settled (6 interleaved pairs, faster in each; CPU experts 27.9 instead of 30.8 ms a token), the same tokens in
+all 12 runs. With the default settings the CPU experts took 9.0 instead of 9.6 ms a token and the speed was the same
+within the noise (40.4 against 39.9 tokens/s, 4 runs each). `STRATA_QUANT_NVFP4_X4=0` turns it off.
 
 ## A new install starts from the experts the model picks most
 

@@ -17,9 +17,11 @@ class Qwen35 final : public Engine {
 public:
     ~Qwen35() override;
     size_t card_row_bytes() const override;
+    std::string row_format_tag() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return !clover_; }
+    bool card_cache_bias() const override { return true; }
 
 protected:
     void load_geometry() override;
@@ -45,10 +47,12 @@ protected:
     void prefetch_layer(int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
+    void slots_moved() override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
+    void on_zero_draft_gap(int64_t from, int64_t to) override;
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }
@@ -56,6 +60,7 @@ protected:
     int block_mask() const override { return mask_; }
     void route_block(int il, float* scores, int n) override;
     void on_reset() override;
+    void on_copy_seq(int from, int to) override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
@@ -170,6 +175,7 @@ private:
     float *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;
     float *qg_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr,
           *score_ = nullptr, *sg_ = nullptr;
+    float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
     float* awork_ = nullptr;   ///< a prompt batch's attention (attend_batch)
     float* q8w_ = nullptr;             ///< a q8 prompt batch's K and V blocks, dequantized to fp16 (kwork | vwork)
     size_t work_halves_ = 0;           ///< the halves of each of q8w_'s two halves (kQ8WorkRows rows at most)
@@ -191,8 +197,12 @@ private:
     block_q4_0* q4_stage_k_ = nullptr;   ///< q4_0 rows written in one step, then dequantized into the ring
     block_q4_0* q4_stage_v_ = nullptr;
     int q4_stage_srows_ = 0;     ///< the rows those staging buffers hold
-    // --basinkv: sparse KV offload & lookahead prefetch pool + shared FP16 staging buffer for exact prefill
-    std::unique_ptr<BasinKvPool> basinkv_;
+    // --basinkv: per-sequence sparse KV offload & lookahead prefetch pools + shared FP16 staging buffer for exact prefill
+    std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
+    BasinKvPool* basinkv_of(int seq) const noexcept {
+        return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
+    }
+    BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     uint16_t* basin_stage_k_ = nullptr;
     uint16_t* basin_stage_v_ = nullptr;
     int basin_stage_rows_ = 0;

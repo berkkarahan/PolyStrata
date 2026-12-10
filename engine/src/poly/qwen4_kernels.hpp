@@ -110,6 +110,10 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+/// For tests: false makes q4_qsa_attend() take the general batch kernel for eight query heads a KV head too, the
+/// code the eight-head instance stands in for, so the two can be compared bit for bit (default true).
+void q4_qsa_attend_g8(bool on);
+void q4_qsa_score_tiled(bool on);   // the tiled prompt kernel (default) or the warp-per-block one, for tests
 
 // ---- 4. MTP (blk.40) Input Fusion ----
 
@@ -133,15 +137,48 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float eps, void* stream, float* snap_past = nullptr, float* snap_state = nullptr,
                          size_t stride = 0, unsigned snaps = 0);
 
+/// Fused GR down(+inject) GEMV + split + SiLU(/hc) + optional Q8_1 quantization of lo (rows in 1..8).
+/// CUDA/HIP supports Q8_0 (8), Q6_K (14, hc_dim % 256 == 0), and BF16 (30, hc_dim % 8 == 0).
+/// Metal supports Q8_0 (8), Q4_K (12, hc_dim % 256 == 0), and Q6_K (14, hc_dim % 256 == 0), lock- and fence-free.
+/// On CUDA/HIP, when lo_xq != nullptr, q8_cnt must point to >= (hc_lr / 32) zero-initialized uint32 counters.
+/// On Metal, q8_cnt is unused (lo_xq is quantized via a follow-up fence-free launch when non-null).
+/// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
+bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* xn_f32,
+                           float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
+                           int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream);
+
+/// Fused GR up GEMV + sigmoid gate + stream mean + optional Q8_1 quantization of mixed (rows in 1..8).
+/// Eliminates the [rows, hc * n_embd] gr_gate_ DRAM round-trip and separate gate_mean launch.
+/// CUDA/HIP supports Q6_K (14, hc_lr % 256 == 0), Q8_0 (8, hc_lr % 32 == 0), and BF16 (30, hc_lr % 8 == 0);
+/// when mixed_xq != nullptr on CUDA/HIP, q8_cnt must point to >= (n_embd / 32) zero-initialized uint32 counters.
+/// Metal supports hc == 4, hc_lr == 256, n_embd % 32 == 0, w_type in {Q6_K (14), Q8_0 (8), Q4_K (12)},
+/// preferring direct FP32 lo_f32 when non-null (eliminating lo Q8_1 quantization) and falling back to lo_xq;
+/// q8_cnt is unused on Metal.
+/// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
+bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, const float* lo_f32,
+                              const float* xn, float* mixed, void* mixed_xq, unsigned* q8_cnt,
+                              int n_embd, int hc, int hc_lr, int rows, void* stream);
+
+/// Fused attention output gate (att * sigmoid(qg + head_dim)) + Q8_1 quantization directly into q8 for B.wo.
+/// Bitwise identical to mul_sigmoid(att, qg + head_dim, head_dim, rows * n_head, 2 * head_dim, false) followed by
+/// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
+void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
+
 #if defined(STRATA_GPU_METAL)
+/// Multi-sequence fused Qwen4 GDN decode path for Engine::step() (1..16 sequences, s_dim == 128):
+/// replaces 2x q4_split_2d + per-sequence conv4_silu/gdn_step_sigmoid + separate Q8_1 quantization (3 launches total).
+/// When out_xq != nullptr (requires v_heads * s_dim % 32 == 0), writes Q8_1 blocks of `out` into out_xq for B.wo.
+void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                              const SeqStates& conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
+                              const float* dt, const float* a_vec, const SeqStates& delta, const float* o_norm,
+                              float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
+                              float eps, void* stream, size_t stride = 0);
+
 /// Fused shared-expert scalar gate + in-place scale: for each row t in [0, rows), computes
 /// s = sigmoid(dot(w_gate, xn[t])) and scales fo[t, :] *= s in one launch.
 void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_embd, int rows, void* stream);
 
-/// Fused GR up-projection + sigmoid gate + hc-stream mean + optional Q8_1 quantization on Metal:
-/// replaces lin(w_up, gr_lo, gr_gate, rows, q_up) + q4_gr_gate_mean_quant(gr_xn, gr_gate, out, out_xq, ...).
-/// Supported for hc == 4, hc_lr == 256, rows in 1..8, n_embd % 32 == 0, w_type in {Q6_K (14), Q8_0 (8), Q4_K (12)}.
-/// Returns true if launched, false to fall back to separate lin + q4_gr_gate_mean_quant.
+/// Legacy Metal overload taking quantized Q8_1 lo directly (forwards to the unified overload above).
 bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, const float* gr_xn,
                               float* out, void* out_xq, int n_embd, int hc, int hc_lr, int rows, void* stream);
 #else
@@ -150,24 +187,6 @@ bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, c
 /// Fused SwiGLU clamp + Q8_1 quantization directly into q8 (separate gate [rows, n] and up [rows, n]; n % 32 == 0).
 /// Bitwise identical to swiglu_clamp(gate, up, h, rows * n, limit) followed by native_quantize_q8_1(h, q8, rows * n, 1).
 void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, int rows, float limit, void* stream);
-
-/// Fused GR down(+inject) GEMV + split + SiLU(/hc) + optional Q8_1 quantization of lo (rows in 1..8).
-/// Supports Q8_0 (type=8), Q6_K (type=14, hc_dim % 256 == 0), and BF16 (type=30, hc_dim % 8 == 0).
-/// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
-/// When lo_xq != nullptr, q8_cnt must point to >= (hc_lr / 32) zero-initialized uint32 counters (self-resetting).
-bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* xn_f32,
-                           float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
-                           int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream);
-
-/// Fused GR up GEMV + sigmoid gate + stream mean + optional Q8_1 quantization of mixed (rows in 1..8).
-/// Eliminates the [rows, hc * n_embd] gr_gate_ DRAM round-trip and separate gate_mean launch.
-/// Uses 4 columns per block (n_embd / 4 blocks) to saturate high-SM GPUs (RTX 4090/5090).
-/// Supports Q6_K (type=14, hc_lr % 256 == 0), Q8_0 (type=8, hc_lr % 32 == 0), and BF16 (type=30, hc_lr % 8 == 0).
-/// When mixed_xq != nullptr, q8_cnt must point to >= (n_embd / 32) zero-initialized uint32 counters (self-resetting).
-/// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
-bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, const float* lo_f32,
-                              const float* xn, float* mixed, void* mixed_xq, unsigned* q8_cnt,
-                              int n_embd, int hc, int hc_lr, int rows, void* stream);
 
 /// Fused MoE combine + GR tail write + optional DFlash2 HC mean tap:
 ///   1) fo_i = fo[t, i] * sigmoid(sg[t]) + sum_k (w[t,k] * down_scale[ids[t,k]]) * d[t,k,i]
@@ -179,10 +198,189 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
                              const float* inject, float* tap_out, int64_t tap_stride,
                              int n_embd, int n_used, int hc, int rows, void* stream);
 
-/// Fused attention output gate (att * sigmoid(qg + head_dim)) + Q8_1 quantization directly into q8 for B.wo.
-/// Bitwise identical to mul_sigmoid(att, qg + head_dim, head_dim, rows * n_head, 2 * head_dim, false) followed by
-/// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
-void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
+/// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
+/// -1 = read STRATA_POLY_GR_FAST env (default OFF), 0 = force OFF, 1 = force ON.
+void q4_gr_fast_override(int mode);
+
+// ---- 7. Opt-in Looped Qwen4 Cross-Pass Bridge Kernels (v3 & Open-Channel v4 delta_rms_match) ----
+
+/// Prepares HCWorkspaceEntry inputs for [rows, hc, n_embd]:
+///   ns[t, c] = rms_norm(s_prev[t, c], w_norm_s[c], eps)
+///   na[t, c] = rms_norm(anchor[t, c], w_norm_a[c], eps)
+///   cat_in[t, 0..hc*n_embd-1] = ns[t], cat_in[t, hc*n_embd..2*hc*n_embd-1] = na[t]
+///   stats[(t*hc+c)*2 + 0] = rms(anchor[t, c])
+///   stats[(t*hc+c)*2 + 1] = s_hat_mul_ref_rms ? rms(anchor[t, c]) : rms(anchor[t, c]) / rms(ns[t, c])
+void q4_loop_entry_prep(const float* anchor, const float* s_prev,
+                        const float* w_norm_s, const float* w_norm_a,
+                        float* cat_in, float* stats,
+                        int n_embd, int hc, int rows, float eps, bool s_hat_mul_ref_rms, void* stream);
+
+/// Combines HCWorkspaceEntry low-rank projection output `delta` [rows, hc * n_embd] with `anchor` and `ns` (first half
+/// of `cat_in`):
+///   s_hat = ns * stats[1]
+///   delta_eff = delta_rms_match ? delta * (stats[0] / rms(delta)) : delta
+///   out = anchor + gs_tanh * (s_hat - anchor) + gm_eff * delta_eff
+void q4_loop_entry_combine(const float* anchor, const float* cat_in, const float* delta, const float* stats,
+                           const float* gs_tanh, const float* gm_eff, float* out,
+                           int n_embd, int hc, int rows, float eps, bool delta_rms_match, void* stream);
+
+/// Applies HCCrossPassMixer low-rank residual bridge in place on `x_io` [rows, hc * n_embd]:
+///   delta_eff = delta_rms_match ? delta * (rms(x_io) / rms(delta)) : delta
+///   x_io = one_plus_dk_eff * x_io + gamma_eff * delta_eff
+void q4_loop_mixer_combine(float* x_io, const float* delta,
+                           const float* one_plus_dk_eff, const float* gamma_eff,
+                           int n_embd, int hc, int rows, float eps, bool delta_rms_match, void* stream);
+
+/// Applies optional inference-time LoopCD-Hidden extrapolation in place on `s_final` [rows, hc * n_embd]:
+///   ext = s_final + omega * (s_final - s_ref)
+///   s_final = rms_match(ext, s_final)   (per-stream [n_embd] when per_stream=true, else global [hc*n_embd])
+void q4_loop_cd_hidden(float* s_final, const float* s_ref, float omega,
+                       int n_embd, int hc, int rows, bool per_stream, float eps, void* stream);
+#endif
+
+#if !defined(STRATA_GPU_METAL)
+// ---- The MTP draft head screened by a 2-bit copy of the output matrix (CUDA, HIP; qwen4.cu) ----
+
+/// Bytes of the 2-bit copy of n_rows rows of 2,048 (640 a row).
+size_t q4_head2_bytes(int64_t n_rows);
+/// Bytes of the scratch q4_head2_pick() takes.
+size_t q4_head2_scratch_bytes(int64_t n_rows);
+/// The copy of n_rows Q6_K rows of n_in (2,048) values: 2-bit levels, an FP16 scale a 32 values.
+void q4_head2_pack(const void* head_q6k, int n_in, int64_t n_rows, void* copy, void* stream);
+/// The guess for the head's input x (2,048 floats): every row scored from the copy, the ones within 5 of the best
+/// (64 at most) from the Q6_K rows, the best of those into *out with its softmax probability, the other rows at
+/// their copy's scores.  *out may be mapped host memory.
+void q4_head2_pick(const void* copy, const void* head_q6k, const float* x, int64_t n_rows, void* scratch,
+                   Likeliest* out, void* stream);
+
+// ---- 8. Native Unrotated NVFP4-G16 KV Cache Kernels (--kv nvfp4, SM80+ CUDA; qwen4.cu) ----
+
+/// Quantize `rows` K and V vectors [rows, n_kv, head_dim] into native NVFP4-G16 KV pools starting at row `pos`
+/// (or wrapped modulo `ring` when `ring > 0`). Per-head stride is head_dim/2 + head_dim/16 bytes (144 B at HD=256).
+void q4_kv_store_nvfp4(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t* v_nvfp4,
+                       int n_kv, int head_dim, int64_t pos, int rows, void* stream, int ring = 0);
+
+/// CUDA Graph / multi-batch variant of q4_kv_store_nvfp4 reading the starting row from device `*at`.
+void q4_kv_store_nvfp4_at(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t* v_nvfp4,
+                          int n_kv, int head_dim, const long long* at, int rows, int ring, void* stream);
+
+/// Sparse QSA GQA attention directly over native NVFP4-G16 K/V pools.
+/// Uses split-K fused CUDA decode when rows <= 16 and part_buf fits, SM80+ FP16 Tensor Core prompt attention
+/// (exact E2M1 x UE4M3 -> FP16) when rows > 16 and dim == 256 on Ampere+, and fused SIMT batch fallback otherwise.
+void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                         const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                         float* out, float* part_buf, size_t part_floats,
+                         int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+
+/// For tests: false forces q4_qsa_attend_nvfp4() to take the fused SIMT batch kernel instead of the SM80+ FP16
+/// Tensor Core prompt kernel so the two can be compared against each other and FP64 (default true).
+void q4_qsa_attend_nvfp4_tc(bool on);
+
+/// Dense causal (or `whole`) GQA attention directly over native NVFP4-G16 K/V pools.
+/// Supports CUDA Graph capture (`at != nullptr` with `room`), ring wrap (`ring > 0`), and streaming piece merge
+/// (`ml_out != nullptr`, writing natural-log {max, sum} pairs compatible with merge_attn_piece()).
+void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                     int64_t pos, int rows, float* out, float* part_buf, size_t part_floats,
+                     int dim, int n_head, int n_kv, float scale, void* stream,
+                     bool whole = false, const long long* at = nullptr, int room = 0,
+                     int ring = 0, float* ml_out = nullptr);
+
+// ---- 9. Opt-in Batched FP16 KV Append (STRATA_POLY_BATCH_KV_F16=1, ported from upstream 744b5d74b) ----
+
+/// True when STRATA_POLY_BATCH_KV_F16=1 is set (default OFF).
+bool q4_batch_kv_f16_enabled();
+
+/// Batched 2D-grid FP16 K+V append for `rows` contiguous tokens in one launch.
+/// Bitwise identical to `store_f16` / `store_f16_at` for both K and V (using `__float2half`).
+/// - When `at != nullptr`, reads base position from device `*at` (CUDA Graph capturable); else uses `pos`.
+/// - When `ring > 0`, VRAM destination row is `(base_pos + t) % ring`; caller ensures `rows <= ring`.
+/// - When `h_keys != nullptr` and `h_vals != nullptr` (CUDA UVA pinned host pools), writes linear row `base_pos + t`
+///   to host pools in the same launch.
+void q4_kv_append_f16_steps(uint16_t* keys, uint16_t* vals, const float* k, const float* v,
+                            int kv_stride, int64_t pos, int rows, int ring, void* stream,
+                            const long long* at = nullptr,
+                            uint16_t* h_keys = nullptr, uint16_t* h_vals = nullptr);
+
+/// Multi-sequence FP16 K+V append table for Qwen4::attn_rows (--batch step).
+struct Q4KvF16Seqs {
+    static constexpr int kMax = 32;
+    uint16_t* keys[kMax] = {};
+    uint16_t* vals[kMax] = {};
+};
+
+/// Batched 2D-grid FP16 K+V append across `rows` (<= 32) multi-sequence rows in one launch.
+/// Row `t` reads its destination row index from `at[2 * t]` (Engine::at_ layout `{pos, turn}`)
+/// and writes K/V to `seqs.keys[t]` / `seqs.vals[t]` at row `at[2 * t]`.
+void q4_kv_append_f16_seqs(const float* k, const float* v, const Q4KvF16Seqs& seqs,
+                           const long long* at, int kv_stride, int rows, void* stream);
+#endif
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+// ---- 9. Opt-in CUDA SM80+ QSA v3 Warp-Specialized TC Attention & TC verify_attn (STRATA_QSA_V3=1; qwen4_qsa_tc.cu) ----
+
+/// Returns true when STRATA_QSA_V3 is enabled (default OFF).
+bool q4_qsa_v3_enabled();
+
+/// Test override for STRATA_QSA_V3: -1 = read env, 0 = force off, 1 = on (verify_attn + prompt warp), 2 = attn_chunk_v2.
+void q4_qsa_v3_override(int mode);
+
+/// Opt-in v3 sparse QSA attention over FP16, Kvq8, or unrotated NVFP4-G16 pools with optional fused sigmoid gate
+/// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Returns true if launched, false to fall back.
+bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                      const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                      const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                      float* out, float* part_buf, size_t part_floats,
+                      int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                      const float* qg = nullptr, void* q8_out = nullptr);
+
+/// Opt-in v3 warp-specialized TC dense causal prompt attention directly over unrotated NVFP4-G16 K/V pools
+/// (replaces fattn_nvfp4's FP16 scratch materialization when STRATA_QSA_V3=1, with optional fused gate + Q8_1).
+bool q4_fattn_nvfp4_v3(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4, int64_t pos, int n,
+                       float* out, int dim, int n_head, int n_kv, float scale, void* stream,
+                       const float* qg = nullptr, void* q8_out = nullptr);
+
+// ---- 10. Opt-in CUDA SM80+ NInfer-Style Fused Chunk-16 GDN Prompt Recurrence (STRATA_POLY_GDN_PROMPT=1) ----
+
+/// Returns true when STRATA_POLY_GDN_PROMPT is enabled (default OFF).
+bool q4_gdn_prompt_enabled();
+
+/// Test override for STRATA_POLY_GDN_PROMPT: -1 = read env, 0 = force off, 1 = force on.
+void q4_gdn_prompt_override(int mode);
+
+/// Scratch workspace bytes required by q4_gdn_prompt_fused() for `rows` tokens and `v_heads` value heads.
+size_t q4_gdn_prompt_work_bytes(int rows, int v_heads);
+
+/// Fused chunk-16 GDN prompt recurrence (4-tap conv1d+SiLU + L2 norm + BF16/TF32 MMA chunk recurrence +
+/// conv hist update + gated output RMSNorm). Reads strided qkv/z/alpha/beta directly (skipping split_2d)
+/// and updates PolyStrata's state[v_heads, s_dim, s_dim] in place. Returns true if launched, false to fall back.
+bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
+                         const float* alpha_in, const float* beta_in, int ab_stride,
+                         const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                         float* state, const float* o_norm, float* out,
+                         float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                         int s_dim, int v_heads, int k_heads, int rows, float eps,
+                         bool sigmoid_gate, void* stream);
+
+// ---- 11. Opt-in CUDA SM80+ QSA Select V2 (TC Scoring, Partitioned Prompt Top-K, Cluster/Reg Decode Top-K) ----
+
+/// Returns true when STRATA_QSA_SELECT_V2 is enabled (default OFF).
+bool q4_qsa_select_v2_enabled();
+
+/// Test override for STRATA_QSA_SELECT_V2: -1 = read env, 0 = off, 1 = BF16 TC + cluster/reg,
+/// 2 = 3xTF32 TC + cluster/reg, 3 = BF16 TC + force non-cluster reg/wide decode top-k.
+void q4_qsa_select_v2_override(int mode);
+
+/// Opt-in QSA block scorer: register-resident decode (rows <= 8) or BF16 / 3xTF32 TC prompt scorer (rows > 8).
+/// Returns true if launched, false to fall back to stock q4_qsa_score.
+bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, int score_stride,
+                     int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                     int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// Opt-in QSA top-k selector: partitioned 4096-block prompt top-k (rows > 16), sm_90+ 8-CTA cluster decode top-k,
+/// and sm_89 1024-thread per-warp histogram register/wide decode top-k. Returns true if launched, false to fall back.
+bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                    int top_blocks, int idx_block, int64_t pos, int rows, void* stream,
+                    const long long* at = nullptr);
 #endif
 
 }  // namespace strata::poly

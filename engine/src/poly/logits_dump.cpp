@@ -44,6 +44,7 @@ const char* const kUsage =
     "  --cold-q2-lut            quantize & repack RAM-resident cold experts to 2-bit T-MAC LUT\n"
     "  --defer-rank N|off       defer cold experts ranked >= N (requires --chunk-size 1)\n"
     "  --attn-requant FMT       Inkling 2 attention requant: q4_0|q5_0|q5_k|q6_k|iq4_nl|off\n"
+    "  --dense-requant SPEC     Qwen4 dense requant: q4_k|q4_0|q5_0|q5_k|iq4_nl[+head]|off\n"
     "  --loop-bf16              Inkling 2 loop controllers in BF16\n"
     "  --no-loop-bf16           Inkling 2 loop controllers in F32\n"
     "  --loopcd-hidden F        Inkling 2 LoopCD-Hidden extrapolation weight in [0, 1]\n"
@@ -258,10 +259,11 @@ int main(int argc, char** argv) {
                 else if (f == "fp8") o.kv_format = strata::poly::KvFmt::kFp8;
                 else if (f == "q8_0") o.kv_format = strata::poly::KvFmt::kQ8_0;
                 else if (f == "q4_0") o.kv_format = strata::poly::KvFmt::kQ4_0;
+                else if (f == "nvfp4" || f == "fp4") o.kv_format = strata::poly::KvFmt::kNvfp4;
                 else if (f == "int8") o.kv_format = strata::poly::KvFmt::kInt8;
                 else if (f == "int8k") o.kv_format = strata::poly::KvFmt::kInt8K;
                 else if (f == "auto") o.kv_format = strata::poly::KvFmt::kAuto;
-                else throw std::runtime_error("--kv must be fp16, fp8, q8_0, q4_0, int8, int8k, or auto");
+                else throw std::runtime_error("--kv must be fp16, fp8, q8_0, q4_0, nvfp4, int8, int8k, or auto");
             }
             else if (a == "--tail-skip") o.tail_skip = number(a, val(), 0);
             else if (a == "--skip-weight") o.skip_weight = real_num(a, val(), 0.f, 1.f);
@@ -276,6 +278,11 @@ int main(int argc, char** argv) {
                 std::string t = val(), low = t;
                 for (char& c : low) c = (char) std::tolower((unsigned char) c);
                 o.attn_requant = (low == "off" || low == "none") ? std::string() : t;
+            }
+            else if (a == "--dense-requant") {
+                std::string low = val();
+                for (char& c : low) c = (char) std::tolower((unsigned char) c);
+                o.dense_requant = (low == "off" || low == "none") ? std::string() : low;
             }
             else if (a == "--loop-bf16") o.loop_bf16 = true;
             else if (a == "--no-loop-bf16") o.loop_bf16 = false;

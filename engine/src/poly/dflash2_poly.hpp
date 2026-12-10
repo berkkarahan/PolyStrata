@@ -43,6 +43,7 @@ public:
     struct LoadOptions {
         WeightQuant quant = WeightQuant::kAuto;
         bool codebook_q4 = false;     ///< quantize selector codebooks to Q4_0 rows (~183 MiB VRAM saved)
+        bool head_q4 = false;         ///< opt-in 4-bit (Q4_0) draft LM head copy (CUDA & HIP; target head untouched)
         int target_n_layer = 0;       ///< if > 0, enforces 0 <= tap < target_n_layer for every tap layer
         int target_n_embd = 0;        ///< if > 0, enforces hidden_size == target_n_embd
         int target_n_vocab = 0;       ///< if > 0, enforces draft vocab <= target_n_vocab
@@ -117,6 +118,20 @@ public:
     /// Async context ingestion for `n <= kMaxRows` rows; follow with context_wait() (or next draft()/context()).
     bool context_async(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     bool context_wait(std::string& err);
+
+    /// Pre-warm early context commit kernels & graphs on an idle device (prevents CUDA_MODULE_LOADING=LAZY
+    /// deadlocks when commit_after() launches beside a live doorbell window; Basalt #1734). Resets the ring after.
+    bool warm_commit(std::string& err);
+
+    /// Launch async context commit for `n` rows (`1..kMaxRows`) at `[pos0, pos0 + n)` from `taps_dev` on the
+    /// drafter's dedicated early-commit stream once `ev_after` (cudaEvent_t) fires, overlapping target LM head.
+    bool commit_after(void* ev_after, const float* taps_dev, int n, int64_t pos0, std::string& err);
+
+    /// Queue a stream-ordered wait on `stream` (cudaStream_t) for any in-flight commit_after() before writing taps.
+    void wait_early_commit(void* stream);
+
+    /// Host-synchronize any in-flight commit_after() (no-op if idle).
+    bool early_commit_sync(std::string& err);
 
     /// Pre-capture CUDA/HIP graphs for n_new = 0..kMaxRows on the fixed device buffer `taps_dev` (typically landing()).
     bool prepare(const float* taps_dev, std::string& err);
