@@ -42,9 +42,10 @@ backend compatible.
 - AMD (HIP) build and validation: [docs/AMD_HIP.md](docs/AMD_HIP.md); multi-GPU: [docs/MULTI_GPU.md](docs/MULTI_GPU.md);
   Mac (Metal): [docs/MAC.md](docs/MAC.md).
 - New work arrives two ways: `simplexai-labs/PolyStrata` is this fork's direct parent (remote `upstream`), and
-  `Niko1221/Strata` is the original project. The procedure in `.opencode/commands/sync-upstream.md` checks both, plans
-  the pull and asks before executing it; OpenCode offers it as `/sync-upstream` and other tools can follow the file
-  directly.
+  `Niko1221/Strata` is the original project. The procedure in `.opencode/commands/sync-upstream.md` merges both and
+  requires `main` to contain both tips, with the fork's Terminal/docs/packaging kept and the test failures at parity
+  with the pre-merge `main`; it asks before merging and again before pushing. OpenCode offers it as `/sync-upstream`,
+  and other tools can follow the file directly.
 - **Zero-byte diff on the Strata project's core.** Keep upstream [Strata](https://github.com/Niko1221/Strata) core engine
   files byte-identical (0-byte diff) so merges from upstream stay clean: do not edit `engine/src/` outside
   `engine/src/poly/`, `engine/include/`, or upstream `strata` core files in `engine/cmake/`, `engine/metal/`, or
