@@ -104,6 +104,7 @@ protected:
     float* carried(int i) override;
     void save_run(int il, int64_t pos, uint8_t* dst) override;
     void output_rows(int first, int rows, float* h) override;
+    const void* output_rows_q8(int first, int rows, float* h, void* xq_out) override;
     void finish_logits(float* logits, int rows) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void route_cached(const Layer& L, int il, const float* logits, int32_t token, int* ids, float* w,
@@ -182,6 +183,7 @@ private:
     // experts' sum comes in after the card's
     bool moe_sum_later(int n) const override { return n >= 1 && n <= kConvFew && whole_rec_ && !bell_ && !rows_of_; }
     bool bells() const override { return true; }
+    bool metal_bell_defer_ok() const override { return defer_inject_fo_; }
     // follow()'s half-life: 32 tokens, not 128.  Replayed on routing traces of 18 answers (code, chat and prose
     // after 2K-32K prompts, 512 tokens each, IQ4_NL on an 8 GB RTX 2070), the experts found in VRAM went from 80.7%
     // to 82.3% at 2 swaps a token instead of 0.6: an answer moves from topic to topic faster than 128 tokens follow.
@@ -201,8 +203,8 @@ private:
     // more than the memset: with experts on the CPU and no doorbell a token's layers are launched one by one
     bool shared_recorded() const override { return false; }
 #endif
-    // routed on the card in that recording: the host reads neither
-    bool router_rows_to_host(int) const override { return !whole_rec_; }
+    // routed on the card in that recording (or via the doorbell): the host reads neither
+    bool router_rows_to_host(int) const override { return !whole_rec_ && !bell_; }
     // Both GGUFs' routers are F32 of BF16 values: as BF16 a token reads half of their bytes, the same scores
     // (gemv_bf16() is gemv_f32()'s sums, a prompt batch's gemm_f32() takes them widened).  Idea: merbanan's Strata
     // branch inkling2-turing.

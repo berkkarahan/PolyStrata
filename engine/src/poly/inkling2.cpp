@@ -3764,6 +3764,19 @@ void Inkling2::apply_deferred(int prev_il, int prev_pass, int cur_il, const floa
 void Inkling2::bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) {
     float* const dst = prev_il >= 0 ? defer_target(cur_il, pass_of(cur_il)) : nullptr;
     const float* const prev_w = (prev_il >= 0 && !defer_inject_fo_) ? fp(blocks_[(size_t) prev_il].f_conv) : nullptr;
+#if !defined(STRATA_GPU_SYCL)
+    if (rows_of_) {
+        InkStateRows st{};
+        if (prev_il >= 0 && !defer_inject_fo_) {
+            const Slot& base = slots_[(size_t) slot_of(prev_il, prev_pass)];
+            const float* const base_pf = past_f(base);
+            for (int i = 0; i < n; ++i) st.p[i] = seq_state(rows_of_[i].seq, base_pf);
+        }
+        bell_add_ink_defer_rows(h_bell_, d_bell_seq_, h_cpu_, fo_, h_cpu_def_[0], h_cpu_def_[1], dst, prev_w, st,
+                                n_embd_, taps_, n, st_);
+        return;
+    }
+#endif
     float* prev_st = nullptr;
     if (prev_il >= 0 && !defer_inject_fo_) {
         const Slot& ps = slots_[(size_t) slot_of(prev_il, prev_pass)];
@@ -3830,6 +3843,27 @@ void Inkling2::output_rows(int first, int rows, float* h) {
     float* mixed[1] = {mixf_ + at};
     ink_mix(streams_of((n_layer_ - 1) / blk_ + 1, at), fp(out_query_), 1, mixed, n_embd_, rows, st_);
     rms_norm(mixf_ + at, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
+}
+
+const void* Inkling2::output_rows_q8(int first, int rows, float* h, void* xq_out) {
+#if defined(STRATA_GPU_METAL)
+    static const bool fused_out = [] {
+        const char* v = std::getenv("STRATA_METAL_FUSED_OUT_HEAD");
+        return !(v && std::strcmp(v, "0") == 0);
+    }();
+    if (fused_out && opt_.metal_optimize && rows == 1 && xq_out && (n_embd_ % 32) == 0 && n_embd_ <= 4096 &&
+        output_.type != kTypeF32 && output_.type != kTypeBF16) {
+        const size_t at = (size_t) first * n_embd_;
+        float* mixed[1] = {mixf_ + at};
+        ink_mix_norm(streams_of((n_layer_ - 1) / blk_ + 1, at), fp(out_query_), 1, mixed, n_embd_, 1,
+                     fp(out_norm_), h, rms_eps_, st_, xq_out, false);
+        return xq_out;
+    }
+#else
+    (void) xq_out;
+#endif
+    output_rows(first, rows, h);
+    return nullptr;
 }
 
 // The scores' soft cap, and the output matrix's rows past the vocabulary out of every pick.

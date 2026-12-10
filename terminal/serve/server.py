@@ -83,6 +83,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     COALESCE_WAIT_MS,
     CTX_SLACK,
     ContextOverflow,
+    DegenerateLoopGuard,
     EFFORT_TEXT,
     EFFORT_TURN,
     ENGINE_SILENCE_S,
@@ -922,6 +923,7 @@ class StrataEngine:
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
     turn_ids = frozenset()               # Service: the tokens that open a chat turn (turn_key()); survives restart()
+    effort_tail_ids: tuple[int, ...] = ()   # Service: trailing effort turn header after <|im_start|> (turn_key()); survives restart()
     # Service: the tokens the engine itself ends a reply on (its default --eos-ids); survives restart().  A slot request
     # whose last token is one of them has its BDONE right behind it.  EOS_IDS is ChatML's: a Gemma reply ending at
     # <turn|> was taken for a consumer that left early, and the slot went down the BSTOP path (#1994, #1603).
@@ -1277,6 +1279,7 @@ class StrataEngine:
                 try:
                     ev = json.loads(line[7:])
                     if isinstance(ev, dict) and self.proc is proc:
+                        self.binary_trace_events = True
                         with self._trace_lock:
                             self.trace_events.append(ev)
                 except (ValueError, TypeError):
@@ -1721,8 +1724,15 @@ class StrataEngine:
     def turn_key(self, ids) -> str:
         """`turn_at=POS`: where the prompt's last turn begins (its last token of turn_ids).  strata-poly keeps a
         checkpoint there, which the chat's next request goes on from; the Qwen3.8 engine skips the key and finds the
-        place itself."""
+        place itself.  With `effort_tail_ids` ("effort_position": "end"), a trailing effort system turn right before
+        the assistant turn stays outside the checkpoint so changing reasoning effort keeps the cached conversation."""
         at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
+        tail = getattr(self, "effort_tail_ids", ())
+        if at is not None and at > 0 and tail:
+            prev = next((i for i in range(at - 1, 0, -1) if ids[i] in self.turn_ids), None)
+            n_tail = len(tail)
+            if prev is not None and prev + 1 + n_tail <= len(ids) and tuple(ids[prev + 1:prev + 1 + n_tail]) == tail:
+                at = prev
         return f" turn_at={at}" if at is not None else ""
 
     def prefix_key(self, sampling, ids=None) -> str:
@@ -4257,15 +4267,107 @@ class Vision:
             pass
 
 
+def _arg_flag_value(args: list[str], flag: str) -> tuple[bool, str | None]:
+    """Return `(present, last_value)` for `flag` in an engine argv list; `last_value` is None if dangling."""
+    found = False
+    val: str | None = None
+    prefix = flag + "="
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == flag:
+            found = True
+            if i + 1 < len(args):
+                val = str(args[i + 1])
+                i += 2
+            else:
+                val = None
+                i += 1
+            continue
+        if isinstance(tok, str) and tok.startswith(prefix):
+            found = True
+            val = tok[len(prefix):]
+        i += 1
+    return found, val
+
+
+def _cfg_arg_tokens(cfg: dict, args: list[str] | None) -> list[str]:
+    if args is not None:
+        return list(args)
+    out = list(cfg.get("args") or [])
+    ua = cfg.get("user_args")
+    if isinstance(ua, list):
+        out += ua
+    return out
+
+
+def effective_shared_prefix_mib(cfg: dict, args: list[str] | None = None) -> int:
+    """Resolved `--shared-prefix-mib` budget from top-level config key (winning over args) or engine args (0 = off)."""
+    if "shared_prefix_mib" in cfg and cfg["shared_prefix_mib"] is not None:
+        raw = cfg["shared_prefix_mib"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise ValueError(f'"shared_prefix_mib" must be a whole number >= 0, not {raw!r}')
+        return raw
+    found, raw_arg = _arg_flag_value(_cfg_arg_tokens(cfg, args), "--shared-prefix-mib")
+    if found:
+        if raw_arg is None:
+            raise ValueError('"--shared-prefix-mib" requires a non-negative integer MiB')
+        try:
+            val = int(raw_arg)
+        except (TypeError, ValueError):
+            raise ValueError(f'"--shared-prefix-mib" must be a whole number >= 0, not {raw_arg!r}') from None
+        if val < 0:
+            raise ValueError(f'"--shared-prefix-mib" must be a whole number >= 0, not {raw_arg!r}')
+        return val
+    return 0
+
+
+def _has_conversation_cache(cfg: dict) -> bool:
+    """True when cfg enables --conversation-cache-mib (> 0 or 'auto')."""
+    raw_cfg = cfg.get("conversation_cache_mib")
+    if isinstance(raw_cfg, int) and not isinstance(raw_cfg, bool) and raw_cfg > 0:
+        return True
+    if isinstance(raw_cfg, str) and raw_cfg.strip().lower() == "auto":
+        return True
+    found, raw_arg = _arg_flag_value(_cfg_arg_tokens(cfg, None), "--conversation-cache-mib")
+    if found and raw_arg is not None:
+        s = raw_arg.strip().lower()
+        if s == "auto":
+            return True
+        try:
+            return int(s) > 0
+        except ValueError:
+            return False
+    return False
+
+
+def effective_effort_position(cfg: dict) -> str:
+    """Resolve "effort_position" ("start" | "end"): explicit config wins; when omitted, default to "end" for
+    Qwen4 (arch == "qwen4exp") or when shared-prefix / conversation KV caching is enabled so changing
+    reasoning_effort across interleaved requests preserves the cached prefix."""
+    pos = cfg.get("effort_position")
+    if pos is not None:
+        if pos not in ("start", "end"):
+            raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
+        return pos
+    if cfg.get("arch") == "qwen4exp" or effective_shared_prefix_mib(cfg) > 0 or _has_conversation_cache(cfg):
+        return "end"
+    return "start"
+
+
+def _is_poly_binary(cfg: dict, exe: str) -> bool:
+    return poly_engine(cfg) or Path(str(exe or "")).stem.lower() in ("strata-poly", "strata-glm")
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
-    """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
-    the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
-    default) or the engine is too old for it (said once; the prompt stays the default one).  ValueError for a value
-    other than "start" / "end"."""
-    pos = cfg.get("effort_position", "start")
-    if pos not in ("start", "end"):
-        raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
+    """#458: the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
+    the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top,
+    the engine is strata-poly (which receives turn_at=POS from Python instead of --tail-role-token), or the
+    engine is too old for it.  ValueError for a value other than "start" / "end"."""
+    pos = effective_effort_position(cfg)
     if pos == "start":
+        return None
+    if _is_poly_binary(cfg, exe):
         return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
@@ -4274,12 +4376,29 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         known = False
     role = tok.encode("system", parse_special=True)
     if not known or len(role) != 1:
-        print("[strata] effort_position \"end\" needs engine 0.1.39 or newer (--tail-role-token): the reasoning "
-              "effort stays at the top of the prompt", flush=True)
+        if cfg.get("effort_position") == "end":
+            print("[strata] effort_position \"end\" needs engine 0.1.39 or newer (--tail-role-token): the reasoning "
+                  "effort stays at the top of the prompt", flush=True)
         return None
     print("[strata] effort_position end: a request's non-default reasoning effort goes right before the answer, so "
           "changing it keeps the cached conversation", flush=True)
     return ["--tail-role-token", str(role[0])]
+
+
+def resolve_effort_end(cfg: dict, exe: str, tok, *, announce: bool = True) -> tuple[bool, list[str] | None]:
+    """Return `(enabled, cli_args)` for `start_model()` / `counter_for()`.
+    strata-poly checkpoints via Python's `turn_at=POS` (StrataEngine.turn_key) rather than `--tail-role-token`,
+    so this returns `(True, None)` for strata-poly when effort_position resolves to "end"."""
+    pos = effective_effort_position(cfg)
+    if pos == "start":
+        return False, None
+    if _is_poly_binary(cfg, exe):
+        if announce:
+            print("[strata] effort_position end: a request's non-default reasoning effort goes right before the answer, so "
+                  "changing it keeps the cached conversation", flush=True)
+        return True, None
+    cli = effort_end_args(cfg, exe, tok)
+    return bool(cli), cli
 
 
 def apply_ready_timeout(cfg: dict) -> None:
@@ -4496,15 +4615,20 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             cfg, args,
             takes_flag=(lambda flag: engine_has_text(engine_exe, flag.encode())) if engine_exe else None,
         )
-    args = trace_events_args(args, exe or cfg.get("exe"))
+    args = trace_events_args(args, exe or cfg.get("exe"), cfg)
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
 
-def trace_events_args(args: list[str], exe: str | None = None) -> list[str]:
+def trace_events_args(args: list[str], exe: str | None = None, cfg: dict | None = None) -> list[str]:
     """Opt-in lightweight engine trace control lines (TTRACE) when STRATA_TRACE_EVENTS is truthy."""
     if "--trace-events" in args:
         return args
-    raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
+    cfg_env = cfg.get("env") if isinstance(cfg, dict) else None
+    if isinstance(cfg_env, dict) and "STRATA_TRACE_EVENTS" in cfg_env:
+        val = cfg_env.get("STRATA_TRACE_EVENTS")
+        raw = "" if val is None else str(val).strip().lower()
+    else:
+        raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
     if raw not in ("1", "true", "yes", "on"):
         return args
     if not exe or engine_has_text(exe, b"--trace-events") is not True:
@@ -5224,9 +5348,10 @@ class Service:
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
-        # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
-        # turn before the answer instead of the top of the prompt, so switching it keeps the cached conversation
-        self.effort_end = False
+        # #458 ("effort_position": "end", default for qwen4exp / prefix-cached configs): a non-default reasoning effort
+        # goes in a short system turn before the answer instead of the top of the prompt, so switching it keeps the
+        # cached conversation and shared system prefix
+        self._effort_end = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
@@ -5270,7 +5395,8 @@ class Service:
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
-                       "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
+                       "drafts_offered": 0, "drafts_accepted": 0,   # #457: the MTP drafts, summed where reported
+                       "degenerate_loop_aborts": 0}
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -5312,6 +5438,9 @@ class Service:
         # (a): a reply to a request with tools that ends in tool-call markup that is no call is written again once (default
         # on; STRATA_TOOL_MARKUP_RETRY=0 is the way back to sending it as text)
         self.tool_markup_retry = os.environ.get("STRATA_TOOL_MARKUP_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
+        # Conservative circuit breaker for 3-bit malformed tool-call / orphan structural-tag loops during answering and
+        # tool-call phases (default on; STRATA_DEGENERATE_LOOP_GUARD=0 or "degenerate_loop_guard": false turns it off)
+        self.degenerate_loop_guard = os.environ.get("STRATA_DEGENERATE_LOOP_GUARD", "1").strip().lower() not in ("0", "off", "false", "no")
         # opt-in "warm_start": the first turn of the last long prompt with tools (an agent's system prompt), kept
         # next to the config and read when the server starts; a request stops that read and goes first
         self.warm_start = False
@@ -5399,6 +5528,7 @@ class Service:
         self.turn_ids = frozenset(t[0] for t in (tokenizer.encode(s, parse_special=True)
                                                  for s in openers) if len(t) == 1)
         self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (StrataEngine.turn_key)
+        self._sync_tail_effort_ids()
         self.think_open_ids = []
         if self.call_format == "gemma":
             # after its calls Gemma opens the tools' answer, which is the client's to give: the reply ends there.
@@ -5439,6 +5569,32 @@ class Service:
             slots = conversation_slots(self.engine)
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
+
+    @property
+    def effort_end(self) -> bool:
+        return self._effort_end
+
+    @effort_end.setter
+    def effort_end(self, value: bool) -> None:
+        self._effort_end = bool(value)
+        self._sync_tail_effort_ids()
+
+    def _sync_tail_effort_ids(self) -> None:
+        """Keep strata-poly's turn_key() aware of the trailing effort turn header whenever effort_end is enabled."""
+        eng = getattr(self, "engine", None)
+        if eng is None:
+            return
+        tok = getattr(self, "tok", None)
+        if self._effort_end and getattr(self, "call_format", "function") == "function" and tok is not None:
+            seq = tuple(tok.encode("system\nReasoning effort is set to", parse_special=True))
+        else:
+            seq = ()
+        targets = (
+            getattr(eng, "engines", None)
+            or ([eng.prefill, eng.decode] if hasattr(eng, "prefill") and hasattr(eng, "decode") else [eng])
+        )
+        for target in targets:
+            target.effort_tail_ids = seq
 
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
@@ -5942,7 +6098,7 @@ class Service:
         other.apply_settings(settings)
         other.read_shared(target["config"])
         try:
-            other.effort_end = bool(effort_end_args(cfg, engine_exe(cfg), tok))
+            other.effort_end = resolve_effort_end(cfg, engine_exe(cfg), tok, announce=False)[0]
         except ValueError as e:
             raise ValueError(f"{target['id']} cannot be loaded: its config: {e}") from None
         self.counter = (key, other)
@@ -7038,13 +7194,27 @@ class Service:
         events: list[dict] = []
         for ev in raw_events:
             ts = ev.get("ts_ms")
-            if not isinstance(ts, (int, float)):
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
                 continue
-            dur = float(ev.get("dur_ms") or 0.0)
-            start_ts = float(ts) - max(0.0, dur)
-            if since_ms is not None and float(ts) < float(since_ms):
+            if isinstance(ts, float) and not math.isfinite(ts):
                 continue
-            if until_ms is not None and start_ts > float(until_ms):
+            raw_dur = ev.get("dur_ms")
+            if (
+                isinstance(raw_dur, (int, float))
+                and not isinstance(raw_dur, bool)
+                and (not isinstance(raw_dur, float) or math.isfinite(raw_dur))
+                and raw_dur > 0
+            ):
+                dur = raw_dur
+            else:
+                dur = 0
+            try:
+                start_ts = ts - dur
+            except OverflowError:
+                continue
+            if since_ms is not None and ts < since_ms:
+                continue
+            if until_ms is not None and start_ts > until_ms:
                 continue
             events.append(ev)
         return {
@@ -7096,6 +7266,8 @@ class Service:
              t.get("tool_markup_retries", 0)),
             ("strata:tool_args_repaired_total", "counter", "Tool call arguments (a JSON array or object) that were damaged and read as written",
              t.get("tool_args_repaired", 0)),
+            ("strata:degenerate_loop_aborts_total", "counter", "Replies stopped early by the degenerate output / tool-call loop circuit breaker",
+             t.get("degenerate_loop_aborts", 0)),
             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
         ]
         # #6081: the conversation cache from the engine's log: parks, restores, evictions and the refused parks by reason
@@ -7341,7 +7513,8 @@ class Service:
             and getattr(self.template, "_has_last_query", False)
             and (not getattr(self.template, "_has_add_vision_id", False) or not kwargs.get("add_vision_id"))
         )
-        if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
+        default_efforts = (None, "", "high", "medium") if self.qwen4 else (None, "", "xhigh", "high")
+        if not self.effort_end or self.call_format != "function" or (not off and effort in default_efforts):
             if qwen_inc_ok:
                 return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)))
             prompt = self.template.render(messages, tools=tools, **kwargs)
@@ -7705,12 +7878,16 @@ class Service:
                                                             keep_tool_wrap=not self.qwen4)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
+        default_efforts = (None, "", "high", "medium") if self.qwen4 else (None, "", "xhigh", "high")
+        effort_at_end = self.effort_end and self.call_format == "function" and (off or effort not in default_efforts)
         kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-              if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
+              if effort_at_end else dict(kwargs))
         if self.call_format == "inkling":
             kw = inkling_template_kwargs(kwargs, default=self.inkling_default_effort())
         elif self.hy4:
             kw = hy4_dialect.template_kwargs(kwargs)
+        elif effort_at_end:
+            kw = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kw}
         else:
             kw = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kw,
                   "enable_thinking": not off}
@@ -8173,6 +8350,10 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        loop_guard = DegenerateLoopGuard(self.tok) if self.degenerate_loop_guard else None
+        degenerate_loop: str | None = None
+        last_unread = 0
+        was_post_call_lookahead = False
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -8381,6 +8562,7 @@ class Service:
                                     break
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
+                                prev_state = parser.state
                                 evs = cut(parser.feed(piece))
                                 if evs:
                                     pending_note_evs.extend(evs)
@@ -8406,6 +8588,30 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
+                                if loop_guard is not None:
+                                    if prev_state in ("reasoning", "rcall") and parser.state not in ("reasoning", "rcall"):
+                                        loop_guard.reset()
+                                        last_unread = parser.unread
+                                        was_post_call_lookahead = False
+                                    elif parser.state in ("content", "call", "json", "invoke"):
+                                        in_post_call_lookahead = (
+                                            parser.state == "call" and getattr(parser, "_pending_call", -1) >= 0
+                                        )
+                                        if (in_post_call_lookahead and not was_post_call_lookahead) or any(
+                                            ev.kind == "tool_call" for ev in evs
+                                        ):
+                                            loop_guard.has_malformed_tool = False
+                                        was_post_call_lookahead = in_post_call_lookahead
+                                        new_unread = parser.unread > last_unread
+                                        last_unread = parser.unread
+                                        guard_state = "content" if in_post_call_lookahead else parser.state
+                                        guard_hit = loop_guard.feed(
+                                            t, piece, state=guard_state, malformed_tool=new_unread
+                                        )
+                                        if guard_hit is not None:
+                                            degenerate_loop = guard_hit
+                                            finish = "length"
+                                            break
                                 if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
@@ -8530,14 +8736,15 @@ class Service:
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
-                                and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
+                                and not looped and degenerate_loop is None and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before):
                             # the engine stopped at the hold but the cut is not clean yet (a character split across
                             # tokens, a tag held back) or the reasoning count is short: on from the live session
                             prompt = prompt + seg
                             continue
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
-                                and not cancel.is_set() and not repeated and not looped and parser.state != "reasoning"
+                                and not cancel.is_set() and not repeated and not looped and degenerate_loop is None
+                                and parser.state != "reasoning"
                                 and (stops is None or (stops.hit is None and not stops.held))):
                             # (a): the model stopped (a request with tools).  Read the rest of its output here, as the
                             # end would: a call that is whole there goes out as one; when the reply ends in tool-call
@@ -8577,6 +8784,10 @@ class Service:
                                                              call_format=self.call_format,
                                                              compact_think=self.compact_think)
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
+                                    if loop_guard is not None:
+                                        loop_guard.reset()
+                                        last_unread = 0
+                                        was_post_call_lookahead = False
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
                                             yield "event", ev
@@ -8626,6 +8837,9 @@ class Service:
                         prompt = prompt + seg + extra
                     if cancel.is_set():
                         finish = "cancel"
+                    elif degenerate_loop is not None:
+                        print(f"[strata] degenerate loop guard triggered ({degenerate_loop}) at {n} tokens: "
+                              "ended as \"length\" (STRATA_DEGENERATE_LOOP_GUARD=0 turns this off)", flush=True)
                     elif looped:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
@@ -8682,7 +8896,8 @@ class Service:
                                 "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
-                                "drafts_accepted": last.get("drafts_accepted")})
+                                "drafts_accepted": last.get("drafts_accepted"),
+                                **({"degenerate_loop_guard": degenerate_loop} if degenerate_loop is not None else {})})
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
                                 t["requests"] += 1
@@ -8693,6 +8908,8 @@ class Service:
                                 t["decode_ms"] += last.get("decode_ms") or 0.0
                                 t["drafts_offered"] += last.get("drafts_offered") or 0
                                 t["drafts_accepted"] += last.get("drafts_accepted") or 0
+                                if degenerate_loop is not None:
+                                    t["degenerate_loop_aborts"] = t.get("degenerate_loop_aborts", 0) + 1
                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)
                                 self.latencies.observe(ft0 - started if ft0 else None, n,
                                                        (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
@@ -11425,7 +11642,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     rs = cfg.get("repeat_stop_tokens", REPEAT_STOP_TOKENS)   # #606: opt-out with 0
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise ValueError(f"\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
-    budget = cfg.get("reasoning_budget_tokens")        # #123: a default thinking budget for every request
+    budget = over["reasoning_budget_tokens"] if "reasoning_budget_tokens" in over else cfg.get("reasoning_budget_tokens")
     if budget is not None:
         budget_tokens(budget)
     loops = cfg.get("reasoning_loop_recovery", False)  # #728: false (default) | "stop" | "recover" (true)
@@ -11456,6 +11673,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "cache_dir": over["cache_dir"] if "cache_dir" in over else cfg.get("cache_dir") or None,
         "pin_cache_mib": over["pin_cache_mib"] if "pin_cache_mib" in over else number("pin_cache_mib", int, "a whole number of MiB"),
         "repeat_stop_tokens": rs,
+        "reasoning_budget_configured": budget is not None,
         "reasoning_budget_tokens": budget if budget is not None else 0,
         "reasoning_loop_recovery": loops,
         "idle_unload_s": over["idle_unload_s"] if "idle_unload_s" in over else
@@ -11572,7 +11790,7 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     try:
-        effort_end = effort_end_args(cfg, exe, tok)  # #458
+        effort_end_on, effort_cli = resolve_effort_end(cfg, exe, tok)  # #458
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     from serve import replicas as rp
@@ -11588,11 +11806,12 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     except split_mod.SplitConfigError as e:
         raise SystemExit(f"[strata] config {e}")
     if groups:
-        engine = start_replicas(cfg, groups, exe, effort_end or [], lazy, offline=offline)
+        engine = start_replicas(cfg, groups, exe, effort_cli or [], lazy, offline=offline)
     elif split:
-        engine = start_split(cfg, split, exe, effort_end or [], lazy, offline=offline)
+        engine = start_split(cfg, split, exe, effort_cli or [], lazy, offline=offline)
     else:
-        engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=offline, batch_telemetry=batch_telemetry)
+        engine = start_engine_or_fallback(cfg, exe, effort_cli, env, lazy, tok, offline=offline, batch_telemetry=batch_telemetry)
+    effort_end = effort_cli if effort_cli is not None else (True if effort_end_on else None)
     engine.silence_s = silence                      # an attribute of its own: restart() keeps it
     warn_tight_ram(engine.info.get("arena_mib"))
     note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
@@ -11824,6 +12043,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt-in cache directory (<dir>/pins holds persisted prefix pins; also \"cache_dir\" in the config)")
     ap.add_argument("--pin-cache-mib", type=int, default=None, metavar="MIB",
                     help="RAM budget in MiB for named pinned prefixes (default 0 = unlimited)")
+    ap.add_argument("--reasoning-budget-tokens", type=int, default=None, metavar="N",
+                    help="default thinking token budget for requests that omit their own budget (0 = unlimited; "
+                         "also \"reasoning_budget_tokens\" in the config; explicit request budgets and "
+                         "reasoning_effort='none' still win)")
     ap.add_argument("--replicas", type=int, default=None, metavar="N",
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
@@ -11931,6 +12154,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if a.pin_cache_mib < 0:
             ap.error("--pin-cache-mib must be 0 or more")
         cfg_overrides["pin_cache_mib"] = a.pin_cache_mib
+    if a.reasoning_budget_tokens is not None:
+        if a.reasoning_budget_tokens < 0:
+            ap.error("--reasoning-budget-tokens must be 0 or more")
+        cfg_overrides["reasoning_budget_tokens"] = a.reasoning_budget_tokens
     # (the file was read above, its saved tuning, --parallel, --batch-groups and --split-serve put on it: read again,
     # it lost them, and a server started with --parallel 16 answered one request at a time)
     cfg = {**cfg, **cfg_overrides} if a.config else dict(cfg_overrides)
@@ -12002,6 +12229,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         overrides["cache_dir"] = a.cache_dir
     if a.pin_cache_mib is not None:
         overrides["pin_cache_mib"] = a.pin_cache_mib
+    if a.reasoning_budget_tokens is not None:
+        overrides["reasoning_budget_tokens"] = a.reasoning_budget_tokens
     try:
         settings = model_settings(cfg, overrides)       # #37: the model's own settings, read again at every switch
     except ValueError as e:
@@ -12141,6 +12370,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if not isinstance(retry, bool):
         raise SystemExit(f"[strata] config \"tool_markup_retry\" must be true or false, not {retry!r}")
     svc.tool_markup_retry = svc.tool_markup_retry and retry
+    dlg = cfg.get("degenerate_loop_guard", True)
+    if not isinstance(dlg, bool):
+        raise SystemExit(f"[strata] config \"degenerate_loop_guard\" must be true or false, not {dlg!r}")
+    svc.degenerate_loop_guard = svc.degenerate_loop_guard and dlg
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")

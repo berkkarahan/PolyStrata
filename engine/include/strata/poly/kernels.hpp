@@ -369,6 +369,38 @@ void bell_add_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, 
                     const float* hy_def0, const float* hy_def1, float* def_acc, int n, void* stream);
 /// Pokes bell->ack = seq from a CUDA/HIP stream after its preceding D2H writes are visible to the peer.
 void bell_ack(ExpertBell* bell, uint32_t seq, void* stream);
+#if defined(STRATA_GPU_METAL)
+constexpr int kMetalBellMaxJobs = 128;
+constexpr int kMetalBellMaxRows = 16;
+/// One MoE layer's shared-memory doorbell slot on Metal (unified memory, synchronized via MTLSharedEvent).
+/// Job arrays are partitioned into [0 .. n_jobs) immediate CPU jobs and [n_jobs .. n_jobs + defer_n_jobs) deferred
+/// CPU jobs (computed after signaling the current layer done and merged at the next MoE layer).
+struct MetalBellSlot {
+    int32_t il;
+    int32_t n;
+    int32_t n_used;
+    int32_t n_jobs;
+    int32_t defer_n_jobs;
+    int32_t tail_skipped;
+    int32_t has_cpu;
+    int32_t has_def_cpu;
+    int32_t all_ids[kMetalBellMaxJobs];
+    int32_t job_row[kMetalBellMaxJobs];
+    int32_t job_e[kMetalBellMaxJobs];
+    int32_t job_k[kMetalBellMaxJobs];
+    float job_w[kMetalBellMaxJobs];
+};
+/// Scans n * n_used picks against `table` (device pointers, null = miss), writes `bell_ids` (-1 for misses/skips),
+/// populates `slot` (partitioning surviving misses into immediate [0..n_jobs) and deferred [n_jobs..n_jobs+defer_n_jobs)
+/// when 0 <= defer_from < n_used), and copies `xn` into `bell_x` when n_jobs + defer_n_jobs > 0.
+void metal_bell_ring(const void* const* table, const int32_t* ids, const float* wts, const float* xn,
+                     int32_t* bell_ids, MetalBellSlot* slot, float* bell_x, int il, int n, int n_used, int n_embd,
+                     int tail_skip, float skip_weight, int route_top, void* stream, int defer_from = -1);
+/// Adds `bell_cpu` into `fo` (total_floats floats) when slot->has_cpu != 0, and optionally adds
+/// `prev_bell_cpu_def` into `fo` when prev_slot != nullptr && prev_slot->has_def_cpu != 0.
+void metal_bell_add(const MetalBellSlot* slot, const float* bell_cpu, float* fo, int total_floats, void* stream,
+                    const MetalBellSlot* prev_slot = nullptr, const float* prev_bell_cpu_def = nullptr);
+#endif
 /// copy2() with a third run.  CUDA and HIP only.
 void copy3(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, const void* x2, void* y2, int n2,
            void* stream);
@@ -706,6 +738,33 @@ struct MmvqIdsGuSwiglu {
 bool native_mmvq_ids_gu_swiglu_q8_supported(int ggml_type);
 bool native_mmvq_ids_gu_swiglu_q8(int ggml_type, const MmvqIdsGuSwiglu& ids, int count, int n_in, int n_ff,
                                   void* stream);
+#endif
+
+/// Fused MoE gate_up + SiTU + Q8_1 quantization (Metal on-chip SRAM super-operator): reads x once for both gate and up
+/// (supporting either fused gate_up with table_u == table_g & offset_u == gu_bytes, or split gate/up tables of the same
+/// type), applies optional per-expert gate_s/up_s scales and SiTU(beta, lb), and writes Q8_1 blocks directly to q8_out.
+/// Rows with ids[r] < 0 are skipped cleanly (composable with GPU tail-skip).
+struct MmvqIdsGuSitu {
+    const void* const* table_g = nullptr;
+    const void* const* table_u = nullptr;
+    const int32_t* ids = nullptr;
+    std::size_t offset_g = 0;
+    std::size_t offset_u = 0;
+    const void* x = nullptr;
+    std::size_t x_stride = 0;
+    int x_every = 1;
+    void* q8_out = nullptr;
+    const float* gate_s = nullptr;
+    const float* up_s = nullptr;
+    float beta = 0.0f;
+    float lb = 0.0f;
+};
+#if defined(STRATA_GPU_METAL)
+bool native_mmvq_ids_gu_situ_q8_supported(int ggml_type);
+bool native_mmvq_ids_gu_situ_q8(int ggml_type, const MmvqIdsGuSitu& a, int count, int n_in, int n_ff, void* stream);
+#else
+inline bool native_mmvq_ids_gu_situ_q8_supported(int) { return false; }
+inline bool native_mmvq_ids_gu_situ_q8(int, const MmvqIdsGuSitu&, int, int, int, void*) { return false; }
 #endif
 
 }  // namespace strata::poly
