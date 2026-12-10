@@ -1,6 +1,0 @@
-# The desktop engine cockpit (terminal/gui) only. Like requirements-monitor.txt, the core
-# server and the CLI stay stdlib; setup.py installs this file's packages too, and a
-# checkout without them still runs everything except `python terminal/gui/app.py`.
-# pywebview 6 drives the system WebView2 on Windows, WKWebView on macOS, WebKitGTK on
-# Linux; its own requires pull pythonnet on Windows and PyObjC on a Mac.
-pywebview==6.2.1

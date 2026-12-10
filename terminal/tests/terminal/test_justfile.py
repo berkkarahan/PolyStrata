@@ -10,8 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 JUSTFILE = ROOT / "justfile"
-CORE_RECIPES = ("default", "setup", "gui", "run", "models", "launch", "update", "test")
-PLATFORM_RECIPES = ("setup", "gui", "run", "models", "launch", "update", "test")
+CORE_RECIPES = ("default", "setup", "run", "models", "launch", "update", "test")
+PLATFORM_RECIPES = ("setup", "run", "models", "launch", "update", "test")
 
 
 class JustfileTest(unittest.TestCase):
@@ -40,7 +40,7 @@ class JustfileTest(unittest.TestCase):
         for name in CORE_RECIPES:
             self.assertIn(name, listed.stdout)
 
-        for args in (["setup"], ["gui"], ["run"], ["run", "flint"], ["models"], ["launch"], ["update"], ["test"]):
+        for args in (["setup"], ["run"], ["run", "flint"], ["models"], ["launch"], ["update"], ["test"]):
             dry = subprocess.run([just, "--dry-run", *args], cwd=ROOT, capture_output=True, text=True, check=False)
             self.assertEqual(dry.returncode, 0, f"dry-run {args} failed: {dry.stderr}")
 

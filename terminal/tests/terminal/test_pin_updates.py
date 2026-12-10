@@ -38,7 +38,6 @@ class Pins(unittest.TestCase):
         self.assertEqual([e["version"] for e in pins["numpy"]], ["2.5.3", "2.4.6", "2.2.6"])
         self.assertIn("sys_platform", pins["colorama"][0]["marker"])
         self.assertIn("textual", pins)
-        self.assertIn("pywebview", pins)                    # the GUI group
 
     def test_the_uv_pin_is_one_row_of_the_report(self):
         """report() with the network stubbed: the pinned uv is its own row, and the current release

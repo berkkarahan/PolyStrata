@@ -18,9 +18,8 @@ The repository has a folder for each part:
   MiniCPM-V and Kolibri 1: [docs/BACKENDS.md](docs/BACKENDS.md), [docs/GLM.md](docs/GLM.md), [docs/ORNITH.md](docs/ORNITH.md),
   [docs/DEEPSEEK.md](docs/DEEPSEEK.md).
 - **`terminal/`**: setup (`terminal/setup.py`, started by `START-HERE.bat` / `setup.sh` at the top), the Python server
-  with an OpenAI- and Anthropic-compatible API and a web page with the Monitor (`terminal/serve/`), the desktop engine
-  cockpit (`terminal/gui/`, needs `terminal/requirements-gui.txt`), `polystrata.py`, and the
-  Strata project's Terminal (`strata.py`, `strata_cli/`, `strata_control/`).
+  with an OpenAI- and Anthropic-compatible API and a web page with the Monitor (`terminal/serve/`), `polystrata.py`, and
+  the Strata project's Terminal (`strata.py`, `strata_cli/`, `strata_control/`).
 
 The Qwen engine, the server, the web page and the Terminal come from [Strata](https://github.com/Niko1221/Strata).
 PolyStrata has no chat app of its own: the app it recommends is [Linger](https://github.com/simplexai-labs/linger).

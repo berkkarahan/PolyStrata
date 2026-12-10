@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 RELEASE = ROOT.parent / "docs" / "data" / "release.json"
 
 REQUIREMENTS = ("requirements.txt",)                      # -> [project].dependencies
-EXTRAS = ("requirements-monitor.txt", "requirements-gui.txt", "requirements-dev.txt",
+EXTRAS = ("requirements-monitor.txt", "requirements-dev.txt",
           "requirements-build.txt", "requirements-nvfp4-local.txt")
 
 

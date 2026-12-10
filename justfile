@@ -18,27 +18,6 @@ setup *args:
 setup *args:
     @exec ./setup.sh --setup "$@"
 
-# Open the desktop engine cockpit
-[windows]
-gui:
-    @$uv = if ($env:STRATA_NO_UV -ne '1') { if (Get-Command uv -ErrorAction SilentlyContinue) { 'uv' } elseif (Test-Path 'terminal\.uv\uv.exe') { 'terminal\.uv\uv.exe' } }; \
-    if ($uv) { & $uv run --project terminal --extra gui python terminal\gui\app.py } \
-    elseif (Test-Path 'terminal\python\python.exe') { & 'terminal\python\python.exe' terminal\gui\app.py } \
-    elseif (Test-Path 'terminal\.venv\Scripts\python.exe') { & 'terminal\.venv\Scripts\python.exe' terminal\gui\app.py } \
-    else { Write-Error "No Python environment found. Run 'just setup' first."; exit 1 }; \
-    exit $LASTEXITCODE
-
-# Open the desktop engine cockpit
-[unix]
-gui:
-    @if [ "${STRATA_NO_UV:-}" != "1" ]; then \
-      if command -v uv >/dev/null 2>&1; then exec uv run --project terminal --extra gui python terminal/gui/app.py; fi; \
-      if [ -x terminal/.uv/uv ]; then exec terminal/.uv/uv run --project terminal --extra gui python terminal/gui/app.py; fi; \
-    fi; \
-    if [ -x terminal/python/bin/python3 ]; then exec terminal/python/bin/python3 terminal/gui/app.py; fi; \
-    if [ -x terminal/.venv/bin/python ]; then exec terminal/.venv/bin/python terminal/gui/app.py; fi; \
-    echo "No Python environment found. Run 'just setup' first." >&2; exit 1
-
 # Start a configured model server (or run default launcher if no model is given)
 [windows]
 run model="" *args:

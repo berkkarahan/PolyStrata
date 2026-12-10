@@ -2,17 +2,12 @@
 
 `strata launch` (guided setup, serve and monitor) and `strata connect` (setup for your coding apps): see [TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md).
 
-## The desktop cockpit
-
-`python terminal/gui/app.py` (from the top folder; install `uv pip install --python terminal/.venv/Scripts/python.exe -r terminal/requirements-gui.txt` once, or without `--python` from the `terminal` folder; `uv run --extra gui terminal/gui/app.py` installs it on the first run) opens a window for the everyday round of `strata launch` and `strata monitor`: pick a saved preset (or make, rename, duplicate or delete one), start and stop the engine, watch speed, memory and requests, and in Configure choose any available model from setup — sorted in recommended order with search and status filters, plus fit words, memory needed and download size on every row — pick a context size in plain words (8K…512K, the recommendation marked), and read what a start would do before pressing Start. It drives the same presets, the same launch runner, the same model catalog and the same runtime as the commands below, so nothing it shows is a second source of truth.
-
 ### Shortcuts with `just`
 
 If [just](https://just.systems) is installed, the repository's `justfile` gives short cross-platform commands from the top folder (`just` lists them all):
 
 ```sh
 just setup                               # run interactive setup (or pass flags, e.g. just setup --family qwen --model IQ3_S)
-just gui                                 # open the desktop cockpit (installs pywebview via uv on first run)
 just run                                 # start the default installed model (or run setup if none is installed)
 just run <model>                         # start a configured model server via polystrata.py
 just models                              # list installed models and which one is loaded
